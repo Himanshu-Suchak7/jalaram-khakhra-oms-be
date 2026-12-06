@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     OMS_PDF_TOKEN_SECRET: Optional[str] = None
     PDF_RENDER_TIMEOUT_MS: int = 30000
     PDF_TEMPLATE_VERSION: int = 2
+    # Where to render bill PDFs. Empty: on Vercel use FRONTEND_BASE_URL/api/render-pdf,
+    # elsewhere use local Playwright.
+    PDF_RENDER_URL: Optional[str] = None
 
     # WhatsApp service (whatsapp/ folder, runs on Render): sends bills from the shop's own number
     WA_GATEWAY_URL: Optional[str] = None

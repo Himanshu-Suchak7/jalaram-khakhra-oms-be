@@ -2,10 +2,16 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import time
 import urllib.parse
 
+import httpx
+
+from core.logger import get_logger
 from settings import settings
+
+logger = get_logger(__name__)
 
 PDF_TEMPLATE_VERSION = 2
 
@@ -43,12 +49,20 @@ def generate_invoice_pdf_content(invoice_data: dict) -> bytes:
     if not frontend_base:
         return None
 
+    token = _build_invoice_pdf_token(invoice_data, secret=settings.OMS_PDF_TOKEN_SECRET)
+
+    # On Vercel, Python can't start a browser (missing system libraries), so the frontend
+    # renders the PDF (app/api/render-pdf, Chromium built for serverless).
+    render_url = settings.PDF_RENDER_URL or (f"{frontend_base}/api/render-pdf" if os.environ.get("VERCEL") else None)
+    if render_url:
+        return _render_remote(render_url, token)
+
     try:
         from playwright.sync_api import sync_playwright  # type: ignore
     except Exception:
+        logger.error("Playwright is not installed; set PDF_RENDER_URL to render PDFs remotely")
         return None
 
-    token = _build_invoice_pdf_token(invoice_data, secret=settings.OMS_PDF_TOKEN_SECRET)
     url = f"{frontend_base}/invoice-pdf?token={urllib.parse.quote(token, safe='')}"
 
     try:
@@ -80,5 +94,18 @@ def generate_invoice_pdf_content(invoice_data: dict) -> bytes:
             )
             browser.close()
             return pdf_bytes
-    except Exception:
+    except Exception as e:
+        logger.error(f"Local PDF render failed: {e}")
         return None
+
+
+def _render_remote(render_url: str, token: str):
+    try:
+        resp = httpx.post(render_url, json={"token": token}, timeout=60)
+    except httpx.HTTPError as e:
+        logger.error(f"PDF renderer unreachable ({render_url}): {e}")
+        return None
+    if resp.status_code != 200 or not resp.content.startswith(b"%PDF"):
+        logger.error(f"PDF renderer failed: HTTP {resp.status_code} {resp.text[:200]}")
+        return None
+    return resp.content
