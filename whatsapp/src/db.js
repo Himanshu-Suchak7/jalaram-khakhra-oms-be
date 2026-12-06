@@ -2,11 +2,35 @@ import pg from "pg";
 
 // Same Supabase Postgres as the backend. The WhatsApp login lives in table wa_auth, so the
 // service can restart (or move to another host) without scanning the QR again.
+/**
+ * Cleans the URL people paste from .env: surrounding quotes/spaces, and "sslmode=..."
+ * (newer pg treats sslmode=require as strict certificate checks, which Supabase's
+ * pooler certificate fails). SSL stays on, set below.
+ */
+function cleanDatabaseUrl(raw) {
+    const value = String(raw || "").trim().replace(/^DATABASE_URL=/, "").replace(/^["']|["']$/g, "");
+    try {
+        const url = new URL(value);
+        url.searchParams.delete("sslmode");
+        return url.toString();
+    } catch {
+        return value;
+    }
+}
+
+const DATABASE_URL = cleanDatabaseUrl(process.env.DATABASE_URL);
+const isLocal = /@(localhost|127\.0\.0\.1)[:/]/.test(DATABASE_URL);
+
 export const pool = new pg.Pool({
-    connectionString: process.env.DATABASE_URL,
+    connectionString: DATABASE_URL,
     max: 3,
-    ssl: process.env.DATABASE_URL?.includes("localhost") ? false : {rejectUnauthorized: false},
+    ssl: isLocal ? false : {rejectUnauthorized: false},
 });
+
+/** Host only (never the password), for clear startup errors. */
+export function databaseHost() {
+    try { return new URL(DATABASE_URL).host; } catch { return "(not a valid URL)"; }
+}
 
 export async function initDb() {
     await pool.query(`

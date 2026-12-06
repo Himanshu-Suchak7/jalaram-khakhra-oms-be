@@ -1,6 +1,6 @@
 import http from "node:http";
 import crypto from "node:crypto";
-import {initDb} from "./db.js";
+import {databaseHost, initDb} from "./db.js";
 import {connect, logout, pairingCode, resumeIfLinked, sendDocument, status, normalisePhone} from "./whatsapp.js";
 
 /**
@@ -84,6 +84,13 @@ http.createServer(async (req, res) => {
     }
 }).listen(PORT, async () => {
     console.log(`oms-whatsapp listening on :${PORT}`);
-    await initDb();
+    try {
+        await initDb();
+    } catch (e) {
+        console.error(`Cannot reach the database at ${databaseHost()}: ${e.message}`);
+        console.error("Check DATABASE_URL: paste it without quotes, use the Supabase pooler URL.");
+        process.exit(1);
+    }
+    console.log(`Database OK (${databaseHost()})`);
     await resumeIfLinked().catch((e) => console.error("resume failed:", e.message));
 });
