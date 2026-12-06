@@ -13,6 +13,7 @@ from database.database_models import BusinessSettings
 from dependencies.auth import get_current_user
 from dependencies.roles import admin_required
 from utils.storage import upload_image_to_supabase
+from utils.ttl_cache import TTLCache
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/business", tags=["Business"])
@@ -21,32 +22,34 @@ router = APIRouter(prefix="/business", tags=["Business"])
 
 ALLOWED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/webp"}
 
+_business_cache: TTLCache[dict] = TTLCache(ttl_seconds=30, maxsize=16)
+
 
 @router.get("/")
 def get_business(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     logger.info(f"Fetching business details | requested_by={current_user['sub']}")
 
-    business = db.query(BusinessSettings).first()
-    if not business:
-        # Business not set up yet
-        logger.warning("Business details not found")
-        raise HTTPException(
-            status_code=404,
-            detail="Business details not configured"
-        )
+    def _compute() -> dict:
+        business = db.query(BusinessSettings).first()
+        if not business:
+            logger.warning("Business details not found")
+            raise HTTPException(status_code=404, detail="Business details not configured")
 
-    return {
-        "id": str(business.id),
-        "business_name": business.business_name,
-        "business_address": business.business_address,
-        "business_phone_number": business.business_phone_number,
-        "business_email": business.business_email,
-        "gst_number": business.gst_number,
-        "upi_id": business.upi_id,
-        "upi_qr_image": business.upi_qr_image,
-        "tax_rate": float(business.tax_rate),
-        "shipping_rate": float(business.shipping_rate),
-    }
+        return {
+            "id": str(business.id),
+            "business_name": business.business_name,
+            "business_address": business.business_address,
+            "business_phone_number": business.business_phone_number,
+            "business_email": business.business_email,
+            "gst_number": business.gst_number,
+            "upi_id": business.upi_id,
+            "upi_qr_image": business.upi_qr_image,
+            "tax_rate": float(business.tax_rate),
+            "shipping_rate": float(business.shipping_rate),
+        }
+
+    # Same for all users; TTL keeps it fresh enough for UI.
+    return _business_cache.get_or_set("business_v1", _compute)
 
 
 @router.post("/", status_code=status.HTTP_201_CREATED)

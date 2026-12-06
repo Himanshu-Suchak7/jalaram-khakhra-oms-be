@@ -4,6 +4,7 @@ from starlette.middleware.cors import CORSMiddleware
 
 from routers import auth, users, customers, business, products, orders, inventory, dashboard, profit
 from settings import settings
+from utils.ttl_cache import clear_all_caches
 
 app = FastAPI()
 
@@ -37,10 +38,22 @@ app.add_middleware(
         "http://127.0.0.1:3000",
         "https://jalaram-khakhra-oms-fe.vercel.app",
     ],
+    # Phones on the home Wi-Fi testing the dev app (http://192.168.x.x:3000 / 10.x.x.x).
+    allow_origin_regex=r"http://(192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}):3000",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.middleware("http")
+async def invalidate_read_caches_on_write(request: Request, call_next):
+    # Reads (products, inventory, dashboard) are cached for a few seconds.
+    # After any successful write, drop those caches so the UI shows fresh numbers immediately.
+    response = await call_next(request)
+    if request.method in ("POST", "PATCH", "PUT", "DELETE") and response.status_code < 400:
+        clear_all_caches()
+    return response
+
 
 @app.middleware("http")
 async def enforce_canonical_host(request: Request, call_next):

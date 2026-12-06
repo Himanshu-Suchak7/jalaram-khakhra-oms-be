@@ -1,45 +1,111 @@
-from fastapi import APIRouter, HTTPException, status
+from types import SimpleNamespace
+
+from fastapi import APIRouter, HTTPException, Query, status
 from fastapi.params import Depends
-from sqlalchemy import or_
+from sqlalchemy import or_, func, case
 from sqlalchemy.orm import Session
 
 from core.logger import get_logger
 from database.database import get_db
-from database.database_models import Customers
+from database.database_models import Customers, Orders, OrderStatus
 from dependencies.auth import get_current_user
 from dependencies.roles import admin_required
 from schemas.pydantic_models import CreateCustomerModel, EditCustomerModel
+from utils.ttl_cache import TTLCache
 
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/customers", tags=["Customers"])
 
+_customers_cache: TTLCache[dict] = TTLCache(ttl_seconds=5, maxsize=256)
+
+
+def _summary_subquery(db: Session):
+    """Per-customer khata: orders, billed, received, due, last order (cancelled orders excluded)."""
+    active = Orders.order_status != OrderStatus.CANCELLED
+    return (
+        db.query(
+            Orders.customer_id.label("customer_id"),
+            func.count(Orders.id).filter(active).label("orders_count"),
+            func.coalesce(func.sum(case((active, Orders.total), else_=0)), 0).label("total_billed"),
+            func.coalesce(func.sum(case((active, Orders.amount_paid), else_=0)), 0).label("total_paid"),
+            func.count(Orders.id).filter(Orders.order_status == OrderStatus.PENDING).label("pending_orders"),
+            func.max(Orders.created_at).label("last_order_at"),
+        )
+        .group_by(Orders.customer_id)
+        .subquery()
+    )
+
+
+_NO_ORDERS = SimpleNamespace(orders_count=0, pending_orders=0, total_billed=0, total_paid=0, last_order_at=None)
+
+
+def _summary_fields(row) -> dict:
+    billed = float(row.total_billed or 0)
+    paid = float(row.total_paid or 0)
+    return {
+        "orders_count": int(row.orders_count or 0),
+        "pending_orders": int(row.pending_orders or 0),
+        "total_billed": round(billed, 2),
+        "total_paid": round(paid, 2),
+        "balance_due": round(max(0.0, billed - paid), 2),
+        "last_order_at": row.last_order_at.isoformat() if row.last_order_at else None,
+    }
+
 
 @router.get('/')
 def get_customers(
+        limit: int = Query(200, ge=1, le=500),
+        offset: int = Query(0, ge=0),
         db: Session = Depends(get_db),
         current_user=Depends(get_current_user)
 ):
     logger.info(f"Fetching Customers list | requested_by={current_user['sub']}")
 
-    customers = db.query(Customers).filter(Customers.is_active == True).all()
+    cache_key = ("customers_v3", int(limit), int(offset))
 
-    response = [
-        {
-            'id': str(customer.id),
-            'customer_name': customer.customer_name,
-            'customer_phone_number': customer.customer_phone_number,
-            'customer_address': customer.customer_address,
-            'customer_city': customer.customer_city,
-            'is_active': customer.is_active,
-        } for customer in customers
-    ]
-    logger.info(f"Fetched Customers list successfully | count={len(response)}")
+    def _compute() -> dict:
+        summary = _summary_subquery(db)
+        customers = (
+            db.query(
+                Customers.id,
+                Customers.customer_name,
+                Customers.customer_phone_number,
+                Customers.customer_address,
+                Customers.customer_city,
+                Customers.is_active,
+                summary.c.orders_count,
+                summary.c.pending_orders,
+                summary.c.total_billed,
+                summary.c.total_paid,
+                summary.c.last_order_at,
+            )
+            .outerjoin(summary, summary.c.customer_id == Customers.id)
+            .filter(Customers.is_active == True)
+            # Most recently ordered first (new customers without orders after them).
+            .order_by(summary.c.last_order_at.desc().nulls_last(), Customers.created_at.desc())
+            .limit(limit)
+            .offset(offset)
+            .all()
+        )
 
-    return {
-        "customers": response,
-        "total": len(response),
-    }
+        response = [
+            {
+                "id": str(customer.id),
+                "customer_name": customer.customer_name,
+                "customer_phone_number": customer.customer_phone_number,
+                "customer_address": customer.customer_address,
+                "customer_city": customer.customer_city,
+                "is_active": customer.is_active,
+                **_summary_fields(customer),
+            }
+            for customer in customers
+        ]
+        return {"customers": response, "total": len(response)}
+
+    result = _customers_cache.get_or_set(cache_key, _compute)
+    logger.info("Fetched Customers list successfully | count=%s", result.get("total"))
+    return result
 
 
 @router.post("/")
@@ -91,6 +157,9 @@ def get_customer(customer_id: str, db: Session = Depends(get_db), current_user=D
         logger.warning(f"Tried to access inactive customer | customer_id={customer_id}")
         raise HTTPException(status_code=403, detail="Inactive customer")
 
+    summary = _summary_subquery(db)
+    row = db.query(summary).filter(summary.c.customer_id == customer.id).first()
+
     return {
         "id": str(customer.id),
         "customer_name": customer.customer_name,
@@ -98,6 +167,7 @@ def get_customer(customer_id: str, db: Session = Depends(get_db), current_user=D
         "customer_address": customer.customer_address,
         "customer_city": customer.customer_city,
         "is_active": customer.is_active,
+        **_summary_fields(row or _NO_ORDERS),
     }
 
 

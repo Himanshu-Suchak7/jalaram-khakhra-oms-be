@@ -126,8 +126,13 @@ class InventoryTransactionResponse(BaseModel):
 class OrderResponse(BaseModel):
     id: uuid.UUID
     order_number: str
+    customer_id: uuid.UUID
     customer_name: str
+    customer_phone_number: str
     total_amount: float
+    amount_paid: float
+    balance_due: float
+    items_count: int
     order_status: str
     payment_status: str
     created_at: datetime
@@ -141,6 +146,10 @@ class OrderItemModel(BaseModel):
     product_id: uuid.UUID
     quantity_kg: Decimal = Field(..., gt=0)
     price_per_kg: Decimal = Field(..., gt=0)
+
+class RecordPaymentRequest(BaseModel):
+    amount: Decimal = Field(..., gt=0, max_digits=12, decimal_places=2)
+    note: Optional[str] = Field(None, max_length=500)
 
 class CreateOrderRequest(BaseModel):
     customer_id: uuid.UUID
@@ -262,6 +271,8 @@ class InvoiceSummaryModel(BaseModel):
     grand_total: float
     tax_rate: float
     shipping_rate: float
+    amount_paid: float = 0
+    balance_due: float = 0
 
 class InvoiceResponse(BaseModel):
     invoice_number: str

@@ -17,4 +17,4 @@ Follow these steps in your terminal (make sure you are in the `oms backend` dire
    ```
 
 ---
-**Note:** If you encounter any issues, ensure your `.env` file has the correct `DATABASE_URL` configured.
+**Note:** Alembic uses `DIRECT_DATABASE_URL` (preferred). Your running API uses `DATABASE_URL` (in serverless, prefer the Supabase transaction pooler `:6543`).

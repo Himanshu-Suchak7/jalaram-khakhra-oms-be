@@ -7,7 +7,10 @@ from database.database_models import InventoryTransactions, InventoryActions, Or
 from dependencies.auth import get_current_user
 from dependencies.roles import admin_required
 
-from sqlalchemy import func, case
+from sqlalchemy import and_, case, func
+from fastapi import Query
+
+from utils.ttl_cache import TTLCache
 
 from schemas.pydantic_models import (
     InventorySummaryResponse,
@@ -20,71 +23,91 @@ logger = get_logger(__name__)
 
 router = APIRouter(prefix="/inventory", tags=["inventory"])
 
+_summary_cache: TTLCache[dict] = TTLCache(ttl_seconds=10, maxsize=32)
+_items_cache: TTLCache[dict] = TTLCache(ttl_seconds=5, maxsize=128)
+
 
 @router.get("/summary", response_model=InventorySummaryResponse)
 def get_inventory_summary(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     logger.info("Fetching inventory summary")
 
     try:
-        stock_subq = (
-            db.query(
-                InventoryTransactions.product_id,
-                func.sum(
-                    case(
-                        (InventoryTransactions.action == InventoryActions.ADD, InventoryTransactions.quantity_kg),
-                        (InventoryTransactions.action == InventoryActions.DEDUCT, -InventoryTransactions.quantity_kg),
-                        else_=0
-                    )
-                ).label("stock")
+        cache_key = "inventory_summary_v2"
+
+        def _compute() -> dict:
+            stock_subq = (
+                db.query(
+                    InventoryTransactions.product_id,
+                    func.sum(
+                        case(
+                            (InventoryTransactions.action == InventoryActions.ADD, InventoryTransactions.quantity_kg),
+                            (InventoryTransactions.action == InventoryActions.DEDUCT, -InventoryTransactions.quantity_kg),
+                            else_=0,
+                        )
+                    ).label("stock"),
+                )
+                .group_by(InventoryTransactions.product_id)
+                .subquery()
             )
-            .group_by(InventoryTransactions.product_id)
-            .subquery()
-        )
 
-        reserved_subq = (
-            db.query(
-                OrderItems.product_id,
-                func.sum(OrderItems.quantity_kg).label("reserved")
+            reserved_subq = (
+                db.query(
+                    OrderItems.product_id,
+                    func.sum(OrderItems.quantity_kg).label("reserved"),
+                )
+                .join(Orders, Orders.id == OrderItems.order_id)
+                .filter(Orders.order_status == OrderStatus.PENDING)
+                .group_by(OrderItems.product_id)
+                .subquery()
             )
-            .join(Orders, Orders.id == OrderItems.order_id)
-            .filter(Orders.order_status == OrderStatus.PENDING)
-            .group_by(OrderItems.product_id)
-            .subquery()
-        )
 
-        results = (
-            db.query(
-                Products.id,
-                Products.min_stock_kg,
-                func.coalesce(stock_subq.c.stock, 0).label("stock"),
-                func.coalesce(reserved_subq.c.reserved, 0).label("reserved"),
+            stock_col = func.coalesce(stock_subq.c.stock, 0)
+            reserved_col = func.coalesce(reserved_subq.c.reserved, 0)
+            available_col = (stock_col - reserved_col).label("available_stock")
+
+            agg = (
+                db.query(
+                    func.count(Products.id).label("total_products"),
+                    func.coalesce(
+                        func.sum(case((available_col == 0, 1), else_=0)),
+                        0,
+                    ).label("out_of_stock_products"),
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (
+                                    and_(
+                                        available_col != 0,
+                                        available_col <= Products.min_stock_kg,
+                                    ),
+                                    1,
+                                ),
+                                else_=0,
+                            )
+                        ),
+                        0,
+                    ).label("low_stock_products"),
+                )
+                .outerjoin(stock_subq, Products.id == stock_subq.c.product_id)
+                .outerjoin(reserved_subq, Products.id == reserved_subq.c.product_id)
+                .filter(Products.is_active == True)
+                .one()
             )
-            .outerjoin(stock_subq, Products.id == stock_subq.c.product_id)
-            .outerjoin(reserved_subq, Products.id == reserved_subq.c.product_id)
-            .all()
-        )
 
-        total_products = len(results)
-        low_stock = 0
-        out_of_stock = 0
+            return {
+                "total_products": int(agg.total_products or 0),
+                "low_stock_products": int(agg.low_stock_products or 0),
+                "out_of_stock_products": int(agg.out_of_stock_products or 0),
+            }
 
-        for r in results:
-            available_stock = float(r.stock) - float(r.reserved)
-
-            if available_stock == 0:
-                out_of_stock += 1
-            elif available_stock <= float(r.min_stock_kg):
-                low_stock += 1
-
+        result = _summary_cache.get_or_set(cache_key, _compute)
         logger.info(
-            f"Inventory summary computed | total={total_products}, low={low_stock}, out={out_of_stock}"
+            "Inventory summary computed | total=%s, low=%s, out=%s",
+            result["total_products"],
+            result["low_stock_products"],
+            result["out_of_stock_products"],
         )
-
-        return {
-            "total_products": total_products,
-            "low_stock_products": low_stock,
-            "out_of_stock_products": out_of_stock
-        }
+        return result
 
     except Exception as e:
         logger.error("Error while fetching inventory summary", exc_info=True)
@@ -95,97 +118,107 @@ def get_inventory_summary(db: Session = Depends(get_db), current_user=Depends(ge
 def get_inventory_items(
     search: str = None,
     status: str = None,
+    limit: int = Query(200, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user),
 ):
     logger.info("Fetching inventory items")
 
     try:
+        cache_key = (
+            "inventory_items_v2",
+            current_user.get("role"),
+            search or "",
+            status or "",
+            int(limit),
+            int(offset),
+        )
+
         is_admin = current_user.get("role") == "admin"
 
-        # --- Stock (ADD - DEDUCT) ---
-        stock_subq = (
-            db.query(
-                InventoryTransactions.product_id,
-                func.sum(
-                    case(
-                        (InventoryTransactions.action == InventoryActions.ADD, InventoryTransactions.quantity_kg),
-                        (InventoryTransactions.action == InventoryActions.DEDUCT, -InventoryTransactions.quantity_kg),
-                        else_=0
-                    )
-                ).label("stock")
+        def _compute() -> dict:
+            stock_subq = (
+                db.query(
+                    InventoryTransactions.product_id,
+                    func.sum(
+                        case(
+                            (InventoryTransactions.action == InventoryActions.ADD, InventoryTransactions.quantity_kg),
+                            (InventoryTransactions.action == InventoryActions.DEDUCT, -InventoryTransactions.quantity_kg),
+                            else_=0,
+                        )
+                    ).label("stock"),
+                )
+                .group_by(InventoryTransactions.product_id)
+                .subquery()
             )
-            .group_by(InventoryTransactions.product_id)
-            .subquery()
-        )
 
-        # --- Reserved (PENDING orders) ---
-        reserved_subq = (
-            db.query(
-                OrderItems.product_id,
-                func.sum(OrderItems.quantity_kg).label("reserved")  # ⚠️ using quantity (your DB)
+            reserved_subq = (
+                db.query(
+                    OrderItems.product_id,
+                    func.sum(OrderItems.quantity_kg).label("reserved"),
+                )
+                .join(Orders, Orders.id == OrderItems.order_id)
+                .filter(Orders.order_status == OrderStatus.PENDING)
+                .group_by(OrderItems.product_id)
+                .subquery()
             )
-            .join(Orders, Orders.id == OrderItems.order_id)
-            .filter(Orders.order_status == OrderStatus.PENDING)
-            .group_by(OrderItems.product_id)
-            .subquery()
-        )
 
-        # --- Main Query ---
-        query = (
-            db.query(
-                Products.id,
-                Products.product_name,
-                Products.price_per_kg,
-                Products.cost_price_per_kg,
-                Products.product_image,
-                Products.min_stock_kg,
-                func.coalesce(stock_subq.c.stock, 0).label("stock"),
-                func.coalesce(reserved_subq.c.reserved, 0).label("reserved"),
+            stock_col = func.coalesce(stock_subq.c.stock, 0)
+            reserved_col = func.coalesce(reserved_subq.c.reserved, 0)
+            available_col = (stock_col - reserved_col).label("available_stock")
+
+            stock_status_col = case(
+                (available_col == 0, "OUT_OF_STOCK"),
+                (available_col <= Products.min_stock_kg, "LOW_STOCK"),
+                else_="OK",
+            ).label("stock_status")
+
+            query = (
+                db.query(
+                    Products.id,
+                    Products.product_name,
+                    Products.price_per_kg,
+                    Products.cost_price_per_kg,
+                    Products.product_image,
+                    Products.min_stock_kg,
+                    available_col.label("available_stock"),
+                    stock_status_col,
+                )
+                .outerjoin(stock_subq, Products.id == stock_subq.c.product_id)
+                .outerjoin(reserved_subq, Products.id == reserved_subq.c.product_id)
+                .filter(Products.is_active == True)
             )
-            .outerjoin(stock_subq, Products.id == stock_subq.c.product_id)
-            .outerjoin(reserved_subq, Products.id == reserved_subq.c.product_id)
-            .filter(Products.is_active == True)
-        )
 
-        # --- Search filter ---
-        if search:
-            query = query.filter(Products.product_name.ilike(f"%{search}%"))
+            if search:
+                query = query.filter(Products.product_name.ilike(f"%{search}%"))
+            if status:
+                query = query.filter(stock_status_col == status)
 
-        results = query.all()
+            rows = query.order_by(Products.product_name.asc()).limit(limit).offset(offset).all()
 
-        data = []
+            data = [
+                {
+                    "product_id": str(r.id),
+                    "product_name": r.product_name,
+                    "price_per_kg": float(r.price_per_kg),
+                    "has_cost_price": r.cost_price_per_kg is not None,
+                    "cost_price_per_kg": float(r.cost_price_per_kg)
+                    if (is_admin and r.cost_price_per_kg is not None)
+                    else None,
+                    "stock_kg": round(float(r.available_stock or 0), 2),
+                    "min_stock_kg": float(r.min_stock_kg),
+                    "status": r.stock_status,
+                    "image": r.product_image,
+                }
+                for r in rows
+            ]
 
-        for r in results:
-            available_stock = float(r.stock) - float(r.reserved)
+            return {"message": "Inventory Items", "count": len(data), "data": data}
 
-            # --- Status logic ---
-            if available_stock == 0:
-                stock_status = "OUT_OF_STOCK"
-            elif available_stock <= float(r.min_stock_kg):
-                stock_status = "LOW_STOCK"
-            else:
-                stock_status = "OK"
-
-            # --- Status filter ---
-            if status and stock_status != status:
-                continue
-
-            data.append({
-                "product_id": str(r.id),
-                "product_name": r.product_name,
-                "price_per_kg": float(r.price_per_kg),
-                "has_cost_price": r.cost_price_per_kg is not None,
-                "cost_price_per_kg": float(r.cost_price_per_kg) if (is_admin and r.cost_price_per_kg is not None) else None,
-                "stock_kg": round(available_stock, 2),
-                "min_stock_kg": float(r.min_stock_kg),
-                "status": stock_status,
-                "image": r.product_image
-            })
-
-        logger.info(f"Inventory items fetched: {len(data)} records")
-
-        return {"message": "Inventory Items","count": len(data),"data": data}
+        result = _items_cache.get_or_set(cache_key, _compute)
+        logger.info("Inventory items fetched: %s records", result.get("count"))
+        return result
 
     except Exception:
         logger.error("Error while fetching inventory items", exc_info=True)

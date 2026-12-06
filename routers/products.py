@@ -1,6 +1,6 @@
 from decimal import Decimal, InvalidOperation
 
-from fastapi import APIRouter, status, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Query, status, HTTPException, Request, UploadFile
 from fastapi.params import Depends
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -13,12 +13,15 @@ from dependencies.auth import get_current_user
 from dependencies.roles import admin_required
 from schemas.pydantic_models import AddProductModel, EditProductModel
 from utils.storage import upload_image_to_supabase
+from utils.ttl_cache import TTLCache
 
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/products", tags=["products"])
 
 ALLOWED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/webp"}
+
+_products_cache: TTLCache[dict] = TTLCache(ttl_seconds=5, maxsize=256)
 
 
 def _extract_upload(field) -> UploadFile | None:
@@ -89,30 +92,53 @@ def _upload_image_if_present(upload: UploadFile | None) -> str | None:
 
 
 @router.get('/')
-def get_products(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+def get_products(
+    limit: int = Query(200, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
     logger.info(f"Fetching products list | requested_by={current_user['sub']}")
 
     is_admin = current_user.get("role") == "admin"
-    products = db.query(Products).filter(Products.is_active == True).all()
+    cache_key = ("products_v2", "admin" if is_admin else "user", int(limit), int(offset))
 
-    response = [
-        {
-            "id": str(product.id),
-            "name": product.product_name,
-            "price": product.price_per_kg,
-            "has_cost_price": product.cost_price_per_kg is not None,
-            "cost_price_per_kg": float(product.cost_price_per_kg) if (is_admin and product.cost_price_per_kg is not None) else None,
-            "image": product.product_image,
-            "is_active": product.is_active,
-        }
-        for product in products
-    ]
-    logger.info(f"Products list fetched successfully | count={len(response)}")
+    def _compute() -> dict:
+        rows = (
+            db.query(
+                Products.id,
+                Products.product_name,
+                Products.price_per_kg,
+                Products.cost_price_per_kg,
+                Products.product_image,
+                Products.is_active,
+            )
+            .filter(Products.is_active == True)
+            .order_by(Products.product_name.asc())
+            .limit(limit)
+            .offset(offset)
+            .all()
+        )
 
-    return {
-        "products": response,
-        "total": len(response),
-    }
+        response = [
+            {
+                "id": str(product.id),
+                "name": product.product_name,
+                "price": product.price_per_kg,
+                "has_cost_price": product.cost_price_per_kg is not None,
+                "cost_price_per_kg": float(product.cost_price_per_kg)
+                if (is_admin and product.cost_price_per_kg is not None)
+                else None,
+                "image": product.product_image,
+                "is_active": product.is_active,
+            }
+            for product in rows
+        ]
+        return {"products": response, "total": len(response)}
+
+    result = _products_cache.get_or_set(cache_key, _compute)
+    logger.info("Products list fetched successfully | count=%s", result.get("total"))
+    return result
 
 
 @router.post("/", status_code=status.HTTP_201_CREATED)

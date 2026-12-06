@@ -95,7 +95,19 @@ class Orders(TimeStamp, Base):
     payment_status = Column(Enum(PaymentStatus, name='payment_status'), nullable=False, default=PaymentStatus.UNPAID)
     subtotal = Column(Numeric(12, 2), nullable=False)
     total = Column(Numeric(12, 2), nullable=False)
+    # Sum of OrderPayments.amount, kept in sync on every payment change (fast list/khata queries).
+    amount_paid = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
     notes = Column(Text, nullable=True)
+
+
+class OrderPayments(TimeStamp, Base):
+    """Money received against an order. One row per payment (cash/UPI on a given day)."""
+    __tablename__ = "order_payments"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    order_id = Column(UUID(as_uuid=True), ForeignKey("orders.id", ondelete="CASCADE"), nullable=False, index=True)
+    amount = Column(Numeric(12, 2), nullable=False)
+    note = Column(Text, nullable=True)
+    received_by = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
 
 
 class OrderItems(TimeStamp, Base):

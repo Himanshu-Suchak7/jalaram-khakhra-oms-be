@@ -2,7 +2,7 @@ import os
 import shutil
 import uuid
 
-from fastapi import APIRouter, HTTPException, File, UploadFile, Form
+from fastapi import APIRouter, HTTPException, File, UploadFile, Form, Query
 from fastapi.params import Depends
 from sqlalchemy.orm import Session
 from sqlalchemy import or_
@@ -16,6 +16,7 @@ from dependencies.roles import admin_required
 from schemas.pydantic_models import CreateUserModel, UpdateUserRoleModel, ChangePasswordModel, EditUserProfileModel
 from utils.security import hash_password
 from utils.storage import upload_image_to_supabase
+from utils.ttl_cache import TTLCache
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/users", tags=["Users"])
@@ -24,34 +25,54 @@ router = APIRouter(prefix="/users", tags=["Users"])
 
 ALLOWED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/webp"}
 
+_users_cache: TTLCache[dict] = TTLCache(ttl_seconds=5, maxsize=128)
+
 
 @router.get("/")
 def get_users(
+        limit: int = Query(200, ge=1, le=500),
+        offset: int = Query(0, ge=0),
         db: Session = Depends(get_db),
         current_user=Depends(admin_required)
 ):
     logger.info(f"Fetching users list | requested_by={current_user['sub']}")
 
-    users = db.query(Users).all()
+    cache_key = ("users_v2", int(limit), int(offset))
 
-    response = [
-        {
-            "id": str(user.id),
-            "name": user.name,
-            "email": user.email,
-            "phone_number": user.phone_number,
-            "role": user.role.value,
-            "is_active": user.is_active,
-            "profile_picture": user.profile_picture,
-        }
-        for user in users
-    ]
-    logger.info(f"Users list fetched successfully | count={len(response)}")
+    def _compute() -> dict:
+        users = (
+            db.query(
+                Users.id,
+                Users.name,
+                Users.email,
+                Users.phone_number,
+                Users.role,
+                Users.is_active,
+                Users.profile_picture,
+            )
+            .order_by(Users.created_at.desc())
+            .limit(limit)
+            .offset(offset)
+            .all()
+        )
 
-    return {
-        "users": response,
-        "total": len(response),
-    }
+        response = [
+            {
+                "id": str(user.id),
+                "name": user.name,
+                "email": user.email,
+                "phone_number": user.phone_number,
+                "role": user.role.value,
+                "is_active": user.is_active,
+                "profile_picture": user.profile_picture,
+            }
+            for user in users
+        ]
+        return {"users": response, "total": len(response)}
+
+    result = _users_cache.get_or_set(cache_key, _compute)
+    logger.info("Users list fetched successfully | count=%s", result.get("total"))
+    return result
 
 
 @router.post("/")
