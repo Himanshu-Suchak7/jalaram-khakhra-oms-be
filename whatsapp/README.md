@@ -54,6 +54,7 @@ Then open the app → Settings → Shop WhatsApp → Connect.
 | `WA_GATEWAY_SECRET` | 24+ random characters, the same value as the backend. Generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` |
 | `PORT` | Default 8100 (Render sets this itself) |
 | `LOG_LEVEL` | `warn` by default |
+| `KEEP_ALIVE_URL` | Only off Render: its own public URL for the self-ping (Render uses `RENDER_EXTERNAL_URL`) |
 
 On first start it creates the `wa_auth` table, with row level security on, so Supabase's
 public REST API can't read the WhatsApp keys.
@@ -69,9 +70,10 @@ public REST API can't read the WhatsApp keys.
 3. Copy the service URL, for example `https://oms-whatsapp.onrender.com`.
 4. In the backend's Vercel project, set `WA_GATEWAY_URL` to that URL and `WA_GATEWAY_SECRET`,
    then redeploy.
-5. **Keep it awake:** Render's free plan sleeps after 15 minutes without traffic. Add a free
-   monitor (UptimeRobot or cron-job.org) that calls `https://<service>/health` **every
-   10 minutes**. One service running all month (about 720 hours) fits Render's 750 free hours.
+5. **Keeps itself awake:** Render's free plan sleeps a service after 15 minutes without
+   traffic. The service calls its own public `/health` every ~10 minutes (Render provides
+   `RENDER_EXTERNAL_URL` automatically), so nothing else is needed. One service running all
+   month (about 720 hours) fits Render's 750 free hours. On another host, set `KEEP_ALIVE_URL`.
 6. App → Settings → Shop WhatsApp → Connect, and scan with the shop phone.
 
 After a restart or redeploy, the service reconnects by itself using the keys in `wa_auth`;

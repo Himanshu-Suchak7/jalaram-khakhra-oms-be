@@ -68,6 +68,29 @@ const routes = {
     },
 };
 
+/**
+ * Render's free plan sleeps a service after 15 minutes without outside traffic, which would
+ * drop the WhatsApp connection. The service calls its own public /health every ~10 minutes
+ * (through Render's front door, so it counts as traffic). Render sets RENDER_EXTERNAL_URL;
+ * elsewhere set KEEP_ALIVE_URL, or leave both empty to turn this off.
+ */
+function startKeepAlive() {
+    const base = (process.env.KEEP_ALIVE_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/$/, "");
+    if (!base) return;
+    const ping = async () => {
+        try {
+            const r = await fetch(`${base}/health`, {signal: AbortSignal.timeout(20000)});
+            if (!r.ok) console.warn(`keep-alive: /health answered ${r.status}`);
+        } catch (e) {
+            console.warn(`keep-alive failed: ${e.message}`);
+        }
+    };
+    // 9-11 minutes, a little random so it never lines up exactly with Render's 15-minute timer.
+    const schedule = () => setTimeout(async () => { await ping(); schedule(); }, (9 + Math.random() * 2) * 60 * 1000);
+    schedule();
+    console.log(`keep-alive on: ${base}/health every ~10 min`);
+}
+
 http.createServer(async (req, res) => {
     const path = new URL(req.url, "http://x").pathname;
     if (path === "/health") return send(res, 200, {ok: true, state: status().state});
@@ -92,5 +115,6 @@ http.createServer(async (req, res) => {
         process.exit(1);
     }
     console.log(`Database OK (${databaseHost()})`);
+    startKeepAlive();
     await resumeIfLinked().catch((e) => console.error("resume failed:", e.message));
 });
