@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import Column, String, Boolean, Enum, DateTime, Text, Numeric, ForeignKey
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import declarative_base
 
 Base = declarative_base()
@@ -98,6 +98,10 @@ class Orders(TimeStamp, Base):
     # Sum of OrderPayments.amount, kept in sync on every payment change (fast list/khata queries).
     amount_paid = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
     notes = Column(Text, nullable=True)
+    # Bill issued at delivery: when, and a frozen copy of everything printed on it
+    # (items, business, customer address, rates, totals). Old bills never change by themselves.
+    invoiced_at = Column(DateTime(timezone=True), nullable=True)
+    invoice_snapshot = Column(JSONB, nullable=True)
 
 
 class OrderPayments(TimeStamp, Base):

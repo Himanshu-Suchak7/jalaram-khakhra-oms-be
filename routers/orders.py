@@ -1,6 +1,7 @@
 import hashlib
 import json
 import uuid
+from datetime import datetime, timezone
 from decimal import Decimal
 
 import requests
@@ -279,7 +280,8 @@ def get_orders(
         raise
 
 
-def _invoice_data(db: Session, order: Orders) -> dict:
+def _bill_static(db: Session, order: Orders) -> dict:
+    """Everything printed on a bill that must not change once it is issued."""
     business = db.query(BusinessSettings).first()
     if not business:
         raise HTTPException(status_code=404, detail="Business settings not found")
@@ -287,22 +289,15 @@ def _invoice_data(db: Session, order: Orders) -> dict:
     items = db.query(OrderItems, Products.product_name).join(
         Products, Products.id == OrderItems.product_id
     ).filter(OrderItems.order_id == order.id).all()
-
-    tax_rate = _dec(business.tax_rate) / Decimal("100")
-    shipping_rate = _dec(business.shipping_rate) / Decimal("100")
-
-    subtotal = _dec(order.subtotal)
-    tax = money(subtotal * tax_rate)
-    shipping = money(subtotal * shipping_rate)
-    grand_total = money(subtotal + tax + shipping)
-    amount_paid = money(_dec(order.amount_paid))
-    balance_due = ZERO if order.order_status == OrderStatus.CANCELLED else max(ZERO, money(grand_total - amount_paid))
-
     customer = db.query(Customers).filter(Customers.id == order.customer_id).first()
 
+    subtotal = _dec(order.subtotal)
+    # The order's saved total is the truth (it was worked out with the rates of that day).
+    grand_total = money(_dec(order.total))
+    tax = min(money(subtotal * _dec(business.tax_rate) / Decimal("100")), max(ZERO, grand_total - subtotal))
+    shipping = max(ZERO, money(grand_total - subtotal - tax))
+
     return {
-        "invoice_number": order.invoice_number or f"INV-{order.order_number}",
-        "invoice_date": order.created_at.astimezone(IST).strftime("%Y-%m-%d"),
         "business": {
             "name": business.business_name,
             "address": business.business_address,
@@ -335,6 +330,48 @@ def _invoice_data(db: Session, order: Orders) -> dict:
             "grand_total": float(grand_total),
             "tax_rate": float(business.tax_rate),
             "shipping_rate": float(business.shipping_rate),
+        },
+    }
+
+
+def _issue_invoice(db: Session, order: Orders) -> None:
+    """Give a delivered order its bill number and freeze the bill (once)."""
+    if not order.invoice_number:
+        order.invoice_number = generate_invoice_number(db)
+    if not order.invoiced_at:
+        order.invoiced_at = datetime.now(timezone.utc)
+    if not order.invoice_snapshot:
+        order.invoice_snapshot = _bill_static(db, order)
+
+
+def _invoice_data(db: Session, order: Orders) -> dict:
+    """
+    Delivered order -> the frozen bill (number, date, items, business, rates from the day
+    it was issued); only "Paid / Balance due" and notes are live.
+    Pending / cancelled order -> an "Order summary" with live details and no bill number.
+    """
+    issued = order.order_status == OrderStatus.FULFILLED
+    if issued and not (order.invoice_snapshot and order.invoice_number and order.invoiced_at):
+        # Orders delivered before bills were frozen: freeze them the first time they're opened.
+        _issue_invoice(db, order)
+        db.commit()
+
+    static = order.invoice_snapshot if issued else _bill_static(db, order)
+    grand_total = _dec(static["summary"]["grand_total"])
+    amount_paid = money(_dec(order.amount_paid))
+    balance_due = ZERO if order.order_status == OrderStatus.CANCELLED else max(ZERO, money(grand_total - amount_paid))
+    date_source = order.invoiced_at if issued else order.created_at
+
+    return {
+        "document": "invoice" if issued else "summary",
+        "invoice_number": order.invoice_number if issued else None,
+        "order_number": order.order_number,
+        "invoice_date": date_source.astimezone(IST).strftime("%Y-%m-%d"),
+        "business": static["business"],
+        "bill_to": static["bill_to"],
+        "items": static["items"],
+        "summary": {
+            **static["summary"],
             "amount_paid": float(amount_paid),
             "balance_due": float(balance_due),
         },
@@ -456,14 +493,14 @@ def update_order(order_id: uuid.UUID, payload: CreateOrderRequest, db: Session =
 
         has_payments = _dec(order.amount_paid) > 0
 
-        # full: everything editable. limited: items/customer locked (money already taken
-        # or goods delivered). notes_only: delivered and fully paid. none: cancelled.
+        # full: everything editable. limited: items/customer locked (money already taken).
+        # notes_only: delivered (bill issued). none: cancelled.
         edit_mode = "full"
         if order.order_status == OrderStatus.CANCELLED:
             edit_mode = "none"
-        elif order.order_status == OrderStatus.FULFILLED and order.payment_status == PaymentStatus.PAID:
-            edit_mode = "notes_only"
-        elif order.order_status == OrderStatus.FULFILLED or has_payments:
+        elif order.order_status == OrderStatus.FULFILLED:
+            edit_mode = "notes_only"   # the bill is issued and frozen
+        elif has_payments:
             edit_mode = "limited"
 
         if edit_mode == "none":
@@ -569,8 +606,7 @@ def update_order_status(order_id: uuid.UUID, payload: dict, db: Session = Depend
         )
 
     if new_status == OrderStatus.FULFILLED:
-        if not order.invoice_number:
-            order.invoice_number = generate_invoice_number(db)
+        _issue_invoice(db, order)
 
         order_items = db.query(OrderItems).filter(OrderItems.order_id == order.id).all()
         for item in order_items:
@@ -683,19 +719,16 @@ def update_payment_status(order_id: uuid.UUID, payload: dict, db: Session = Depe
 
 def invoice_pdf_bytes(db: Session, order: Orders) -> tuple[bytes, str]:
     """The bill PDF for an order (cached in storage per invoice contents) + its file name."""
-    if not order.invoice_number:
-        order.invoice_number = generate_invoice_number(db)
-        db.commit()
-
     invoice_data = _invoice_data(db, order)
+    doc_name = invoice_data["invoice_number"] or order.order_number
 
     # The stored file name includes a fingerprint of the invoice contents, so a PDF made
     # before an edit or a payment is never served again for the changed invoice.
     fingerprint = hashlib.sha256(
         json.dumps(invoice_data, sort_keys=True, default=str).encode("utf-8")
     ).hexdigest()[:10]
-    download_filename = f"{order.invoice_number}.pdf"
-    storage_filename = f"{order.invoice_number}-{fingerprint}.pdf"
+    download_filename = f"{doc_name}.pdf"
+    storage_filename = f"{doc_name}-{fingerprint}.pdf"
 
     existing_url = check_invoice_exists(storage_filename)
     if existing_url:
