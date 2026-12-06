@@ -1,0 +1,4 @@
+-r requirements.txt
+# Local only: renders bill PDFs on your PC. On Vercel the frontend renders them
+# (oms-frontend/app/api/render-pdf), so Playwright is not deployed there.
+playwright>=1.40.0

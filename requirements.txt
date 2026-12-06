@@ -73,4 +73,3 @@ urllib3==2.6.3
 uvicorn==0.38.0
 webencodings==0.5.1
 websockets==15.0.1
-playwright>=1.40.0

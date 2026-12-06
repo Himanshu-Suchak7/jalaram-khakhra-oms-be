@@ -14,7 +14,7 @@ Features and plans live in the frontend repo:
 ```powershell
 python -m venv .venv
 .venv\Scripts\activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 python -m playwright install chromium
 alembic upgrade head
 uvicorn main:app --reload --port 8000              # add --host 0.0.0.0 to test from phones
