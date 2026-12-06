@@ -14,6 +14,10 @@ def create_admin():
     try:
         print("⚠️  Only use this script to create the FIRST admin account")
 
+        name = input("Enter full name: ").strip()
+        if not name:
+            print("❌ Name is required")
+            return
         email = input("Enter email: ").strip()
         phone_number = input("Enter phone number: ").strip()
         password = getpass("Enter password: ")
@@ -31,7 +35,7 @@ def create_admin():
 
         admin = Users(
             id=uuid.uuid4(),
-            name="Himanshu Suchak",
+            name=name,
             email=email,
             phone_number=phone_number,
             password=hash_password(password),

@@ -327,7 +327,7 @@ def delete_product(product_id: str, db: Session = Depends(get_db), current_user=
     }
 
 @router.post('/{product_id}/min-stock', status_code=status.HTTP_200_OK)
-def update_min_stock(product_id: str, payload: dict, db: Session = Depends(get_db)):
+def update_min_stock(product_id: str, payload: dict, db: Session = Depends(get_db), _admin=Depends(admin_required)):
     try:
         logger.info(f"Product minimum stock update initiated | product_id={product_id}")
         min_stock = payload.get("min_stock_kg")

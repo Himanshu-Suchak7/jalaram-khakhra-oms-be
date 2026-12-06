@@ -559,7 +559,7 @@ def update_order(order_id: uuid.UUID, payload: CreateOrderRequest, db: Session =
 
 
 @router.delete('/{order_id}', status_code=status.HTTP_204_NO_CONTENT)
-def delete_order(order_id: uuid.UUID, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+def delete_order(order_id: uuid.UUID, db: Session = Depends(get_db), current_user=Depends(admin_required)):
     logger.info(f"Deleting order {order_id}")
     order = _get_order_or_404(db, order_id)
 

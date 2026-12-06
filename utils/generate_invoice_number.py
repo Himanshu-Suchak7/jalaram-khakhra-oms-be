@@ -1,5 +1,6 @@
 from sqlalchemy.orm import Session
-from datetime import datetime
+from sqlalchemy import text
+from utils.timezone import now_ist
 from database.database_models import Orders
 
 def generate_invoice_number(db: Session) -> str:
@@ -8,9 +9,14 @@ def generate_invoice_number(db: Session) -> str:
     Example: INV-26-04-0005
     Resets monthly.
     """
-    now = datetime.now()
+    # Indian time, so the month in the number matches the shop's calendar.
+    now = now_ist()
     # Format according to API_REQUIREMENTS.md: INV-YY-MM-
     prefix = f"INV-{now.strftime('%y-%m')}-"
+
+    # Two orders saved at the same moment must not read the same "last number".
+    # The lock is held until this transaction commits (works through the Supabase pooler).
+    db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": prefix})
     
     # Find the latest invoice number with this prefix
     last_order = (
