@@ -1,0 +1,21 @@
+{
+  "name": "oms-whatsapp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Jalaram Khakhra OMS: sends bills from the shop's WhatsApp number (linked like WhatsApp Web).",
+  "type": "module",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --env-file=.env --watch src/server.js"
+  },
+  "dependencies": {
+    "baileys": "7.1.0",
+    "pg": "8.23.1",
+    "pino": "10.4.0",
+    "qrcode": "1.5.4"
+  }
+}

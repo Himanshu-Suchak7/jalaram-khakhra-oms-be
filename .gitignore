@@ -48,3 +48,5 @@ alembic/versions/*.pyc
 
 
 .codex
+# WhatsApp service (Node)
+whatsapp/node_modules/

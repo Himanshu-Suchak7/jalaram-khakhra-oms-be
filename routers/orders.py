@@ -7,13 +7,14 @@ import requests
 from fastapi import APIRouter, Query, Depends, HTTPException, status
 from fastapi.responses import Response
 from sqlalchemy import func, or_
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session
 
 from core.logger import get_logger
 from database.database import get_db
 from database.database_models import (
     Orders, Customers, OrderItems, OrderPayments, BusinessSettings, Products,
-    InventoryTransactions, InventoryActions, OrderStatus, PaymentStatus,
+    InventoryTransactions, InventoryActions, OrderStatus, PaymentStatus, WhatsAppMessages,
 )
 from dependencies.auth import get_current_user
 from dependencies.roles import admin_required
@@ -146,6 +147,33 @@ def _payments_payload(db: Session, order_id) -> list[dict]:
             "created_at": p.created_at.isoformat(),
         }
         for p in rows
+    ]
+
+
+def _whatsapp_payload(db: Session, order_id) -> list[dict]:
+    # Savepoint: if the whatsapp_messages migration hasn't run yet, the order screen still works.
+    try:
+        with db.begin_nested():
+            rows = (
+                db.query(WhatsAppMessages)
+                .filter(WhatsAppMessages.order_id == order_id)
+                .order_by(WhatsAppMessages.created_at.desc())
+                .limit(10)
+                .all()
+            )
+    except ProgrammingError:
+        logger.warning("whatsapp_messages table missing: run `alembic upgrade head`")
+        return []
+    return [
+        {
+            "id": str(m.id),
+            "status": m.status,
+            "phone": m.phone,
+            "sent_by_name": m.sent_by_name,
+            "error": m.error,
+            "created_at": m.created_at.isoformat(),
+        }
+        for m in rows
     ]
 
 
@@ -343,6 +371,7 @@ def get_order(order_id: uuid.UUID, db: Session = Depends(get_db), current_user=D
         },
         "money": _money_summary(order),
         "payments": _payments_payload(db, order.id),
+        "whatsapp": _whatsapp_payload(db, order.id),
         "items": [
             {
                 "product_id": str(item.OrderItems.product_id),
@@ -652,11 +681,8 @@ def update_payment_status(order_id: uuid.UUID, payload: dict, db: Session = Depe
     return record_payment(order_id, RecordPaymentRequest(amount=balance), db, current_user)
 
 
-@router.get('/{order_id}/invoice.pdf')
-def download_invoice(order_id: uuid.UUID, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    logger.info(f"PDF download requested for order {order_id}")
-    order = _get_order_or_404(db, order_id)
-
+def invoice_pdf_bytes(db: Session, order: Orders) -> tuple[bytes, str]:
+    """The bill PDF for an order (cached in storage per invoice contents) + its file name."""
     if not order.invoice_number:
         order.invoice_number = generate_invoice_number(db)
         db.commit()
@@ -676,9 +702,7 @@ def download_invoice(order_id: uuid.UUID, db: Session = Depends(get_db), current
         logger.info(f"Found existing PDF in storage: {existing_url}")
         resp = requests.get(existing_url, timeout=20)
         if resp.ok:
-            return Response(content=resp.content, media_type="application/pdf", headers={
-                "Content-Disposition": f"attachment; filename={download_filename}"
-            })
+            return resp.content, download_filename
 
     pdf_bytes = generate_invoice_pdf_content(invoice_data)
     if not pdf_bytes:
@@ -690,6 +714,14 @@ def download_invoice(order_id: uuid.UUID, db: Session = Depends(get_db), current
     except Exception as e:
         logger.error(f"Failed to upload PDF: {str(e)}")
 
+    return pdf_bytes, download_filename
+
+
+@router.get('/{order_id}/invoice.pdf')
+def download_invoice(order_id: uuid.UUID, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    logger.info(f"PDF download requested for order {order_id}")
+    order = _get_order_or_404(db, order_id)
+    pdf_bytes, download_filename = invoice_pdf_bytes(db, order)
     return Response(content=pdf_bytes, media_type="application/pdf", headers={
         "Content-Disposition": f"attachment; filename={download_filename}"
     })

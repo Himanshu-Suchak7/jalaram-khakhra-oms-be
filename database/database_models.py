@@ -110,6 +110,21 @@ class OrderPayments(TimeStamp, Base):
     received_by = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
 
 
+class WhatsAppMessages(TimeStamp, Base):
+    """Every bill sent from the shop's WhatsApp: who sent it, to whom, and the delivery ticks."""
+    __tablename__ = "whatsapp_messages"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    order_id = Column(UUID(as_uuid=True), ForeignKey("orders.id", ondelete="CASCADE"), nullable=True, index=True)
+    phone = Column(String(20), nullable=False)
+    kind = Column(String(20), nullable=False, default="bill")
+    # sending | sent | delivered | read | failed
+    status = Column(String(20), nullable=False, default="sending")
+    wa_message_id = Column(String(64), nullable=True, index=True)
+    error = Column(Text, nullable=True)
+    sent_by = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    sent_by_name = Column(String(100), nullable=True)
+
+
 class OrderItems(TimeStamp, Base):
     """Order items table"""
     __tablename__ = "order_items"

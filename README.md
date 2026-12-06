@@ -1,20 +1,103 @@
-# Database Migration Instructions
+# Jalaram Khakhra OMS: backend
 
-Since new fields (`address` and `city`) have been added to the `Customers` table, you need to run a database migration to update your database schema.
+FastAPI + SQLAlchemy + Alembic on Supabase Postgres. Deployed on Vercel (serverless Python).
+Bill PDFs are made with Playwright (Chromium) by printing the frontend route `/invoice-pdf`.
 
-## Alembic Migration Commands
+The `whatsapp/` folder is a separate small Node service (sends bills from the shop's WhatsApp
+number). It runs on Render, not Vercel; see [whatsapp/README.md](whatsapp/README.md).
 
-Follow these steps in your terminal (make sure you are in the `oms backend` directory and your virtual environment is active):
+Features and plans live in the frontend repo:
+`docs/FEATURES.md` and `docs/ROADMAP.md`.
 
-1. **Generate the migration script:**
-   ```powershell
-   alembic revision --autogenerate -m "Add address and city to customers"
-   ```
+## Run locally
 
-2. **Apply the migration to your database:**
-   ```powershell
-   alembic upgrade head
-   ```
+```powershell
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+python -m playwright install chromium
+alembic upgrade head
+uvicorn main:app --reload --port 8000              # add --host 0.0.0.0 to test from phones
+```
 
----
-**Note:** Alembic uses `DIRECT_DATABASE_URL` (preferred). Your running API uses `DATABASE_URL` (in serverless, prefer the Supabase transaction pooler `:6543`).
+## Environment (`.env`, never committed; see `.env.example`)
+
+| Variable | Used for |
+|---|---|
+| `DATABASE_URL` | Running API. On serverless use the Supabase transaction pooler (`:6543`) |
+| `DIRECT_DATABASE_URL` | Alembic migrations (direct connection) |
+| `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_TIMEOUT` | Keep small on serverless (1 / 0 / 10) |
+| `SECRET_KEY`, `ALGORITHM`, `ACCESS_TOKEN_EXPIRE_MINUTES` | JWT login |
+| `SUPABASE_URL`, `SUPABASE_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_BUCKET` | Images and saved PDFs |
+| `FRONTEND_BASE_URL`, `OMS_PDF_TOKEN_SECRET` | PDF rendering (same secret on the frontend) |
+| `WA_GATEWAY_URL`, `WA_GATEWAY_SECRET` | The `whatsapp/` service (same secret there). If empty, WhatsApp status is "not set up" and the app falls back to sharing from the phone |
+
+## Data model
+
+| Table | Notes |
+|---|---|
+| `users` | role `ADMIN` / `USER` (enums are stored by **name**) |
+| `business_settings` | name, address, GST, UPI ID and QR, tax and shipping rates |
+| `customers` | name, phone, address, city |
+| `products` | price per kg, cost price, stock kg, minimum stock |
+| `orders` | `order_status` PENDING / FULFILLED / CANCELLED, `payment_status` UNPAID / PARTIAL / PAID, `amount_paid`, invoice number |
+| `order_items` | kg, price, line total, cost and profit snapshot |
+| `order_payments` | one row per amount received; `amount_paid` and `payment_status` are recomputed from it |
+| `inventory_transactions` | every stock change with a reason |
+| `whatsapp_messages` | each bill sent from the shop number: who sent it, to which phone, ticks (`sending → sent → delivered → read` / `failed`) |
+| `wa_auth` | made by the `whatsapp/` service (not Alembic): the WhatsApp login keys. RLS on |
+
+### Migrations
+
+```powershell
+alembic upgrade head        # uses DIRECT_DATABASE_URL
+alembic heads               # should print one head
+```
+
+Latest ones:
+- `c3c9a7b0a9ab`: performance indexes
+- `d4e5f6a7b8c9`: payments (`order_payments`, `orders.amount_paid`); merges the two
+  heads; backfills PAID orders
+- `e5f6a7b8c9d0`: `whatsapp_messages` (RLS on)
+
+## API
+
+Auth: `Authorization: Bearer <access token>`.
+Roles in the list below: **admin** = owner, **login** = any user.
+
+| Area | Endpoints |
+|---|---|
+| Auth | `POST /auth/login`, `/auth/refresh`, `/auth/logout` |
+| Users | `GET/POST /users/` (admin), `GET/PATCH /users/me`, `PATCH/DELETE /users/{id}`, `PATCH /users/{id}/change-password` (admin) |
+| Customers | `GET/POST /customers/`, `GET /customers/{id}` (with khata: orders, billed, paid, balance due); `PATCH/DELETE` admin |
+| Business | `GET /business/`; `POST/PATCH` admin |
+| Products | `GET /products/`; `POST/PATCH/DELETE` admin; `POST /products/{id}/min-stock` (**no login: to fix**) |
+| Inventory | `GET /inventory/summary`, `/inventory/items`; `POST /inventory/transactions` admin |
+| Orders | `GET/POST /orders/`, `GET/PATCH/DELETE /orders/{id}`, `PATCH /orders/{id}/status/`, `GET /orders/{id}/invoice`, `GET /orders/{id}/invoice.pdf` |
+| Payments | `POST /orders/{id}/payments` `{amount, note}`; `DELETE /orders/{id}/payments/{pid}` admin. The old `PATCH /orders/{id}/payment-status/` only accepts PAID (records the remaining balance) |
+| Dashboard | `GET /dashboard/overview`; `GET /dashboard/profit-summary` admin |
+| Profit | `GET /profit/summary`, `/profit/products`, `/profit/orders` (admin) |
+| WhatsApp | `GET /whatsapp/status` (login; QR only for admin); `POST /whatsapp/connect`, `/pair` `{phone}`, `/logout` (admin); `POST /whatsapp/orders/{id}/send-bill` `{caption}` (login) |
+
+`GET /orders/{id}` returns `order`, `customer`, `money` (total, paid, balance due),
+`payments`, `whatsapp` (the last 10 sends) and `items`. Cost and profit are included only
+for admin.
+
+### How a bill is sent from the shop number
+
+1. The app calls `POST /whatsapp/orders/{id}/send-bill`.
+2. The backend writes a `whatsapp_messages` row (`sending`, with the sender's name).
+3. It makes or reuses the PDF (`invoice_pdf_bytes`: stored in Supabase per invoice contents).
+4. It calls the `whatsapp/` service `POST /send`, authenticated with the `x-gateway-secret` header.
+5. The row becomes `sent` (or `failed` with the reason). Later, the service updates it to
+   `delivered` / `read` as WhatsApp reports ticks.
+
+## Known issues (fix before any public customer page)
+
+- `POST /products/{id}/min-stock` has no auth.
+- Order delete and status change are allowed for any logged-in user.
+- Order and invoice numbers can collide under concurrent saves.
+- There are duplicate edit-order routes.
+- `create_admin.py` has a hard-coded admin name.
+
+See `docs/ROADMAP.md` in the frontend repo.

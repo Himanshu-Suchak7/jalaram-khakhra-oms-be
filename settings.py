@@ -31,6 +31,10 @@ class Settings(BaseSettings):
     PDF_RENDER_TIMEOUT_MS: int = 30000
     PDF_TEMPLATE_VERSION: int = 2
 
+    # WhatsApp service (whatsapp/ folder, runs on Render): sends bills from the shop's own number
+    WA_GATEWAY_URL: Optional[str] = None
+    WA_GATEWAY_SECRET: Optional[str] = None
+
     class Config:
         env_file = BASE_DIR / ".env"
         extra = "forbid"
