@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from core.logger import get_logger
 from database.database import get_db
+from routers.catalogue import catalogue_sends_for_phone
 from database.database_models import Customers, Orders, OrderStatus
 from dependencies.auth import get_current_user
 from dependencies.roles import admin_required
@@ -168,6 +169,7 @@ def get_customer(customer_id: str, db: Session = Depends(get_db), current_user=D
         "customer_city": customer.customer_city,
         "is_active": customer.is_active,
         **_summary_fields(row or _NO_ORDERS),
+        "catalogue_sent": catalogue_sends_for_phone(db, customer.customer_phone_number),
     }
 
 
