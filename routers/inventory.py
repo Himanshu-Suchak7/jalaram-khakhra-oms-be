@@ -182,6 +182,7 @@ def get_inventory_items(
                     Products.cost_price_per_kg,
                     Products.product_image,
                     Products.min_stock_kg,
+                    Products.unit,
                     available_col.label("available_stock"),
                     stock_status_col,
                 )
@@ -210,6 +211,7 @@ def get_inventory_items(
                     "min_stock_kg": float(r.min_stock_kg),
                     "status": r.stock_status,
                     "image": r.product_image,
+                    "unit": r.unit,
                 }
                 for r in rows
             ]

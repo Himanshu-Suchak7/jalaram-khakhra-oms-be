@@ -128,6 +128,7 @@ def _build_items(db: Session, items: list) -> tuple[list[dict], Decimal]:
             "cost_price_per_kg": cost_price,
             "line_total": line_total,
             "profit": profit,
+            "unit": product.unit or "kg",
         })
     return rows, subtotal
 
@@ -319,6 +320,7 @@ def _bill_static(db: Session, order: Orders) -> dict:
                 "quantity_kg": float(item.OrderItems.quantity_kg),
                 "price_per_kg": float(item.OrderItems.price_per_kg),
                 "line_total": float(item.OrderItems.line_total),
+                "unit": item.OrderItems.unit,
             }
             for item in items
         ],
@@ -420,6 +422,7 @@ def get_order(order_id: uuid.UUID, db: Session = Depends(get_db), current_user=D
                 "line_total": float(item.OrderItems.line_total),
                 "profit": float(item.OrderItems.profit)
                 if (is_admin and item.OrderItems.profit is not None) else None,
+                "unit": item.OrderItems.unit,
             }
             for item in items
         ],

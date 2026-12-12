@@ -78,13 +78,19 @@ class AddProductModel(BaseModel):
     product_name: str = Field(..., min_length=2, max_length=100)
     product_price: Decimal = Field(..., gt=0, max_digits=18, decimal_places=2)
     cost_price_per_kg: Optional[Decimal] = Field(None, ge=0, max_digits=18, decimal_places=2)
-    product_image: str = Field(...)
+    product_image: Optional[str] = Field(None)
+    unit: Optional[str] = Field(None, max_length=30)
 
 class EditProductModel(BaseModel):
     product_name: Optional[str] = Field(None, min_length=2, max_length=100)
     product_price: Optional[Decimal] = Field(None, gt=0, max_digits=18, decimal_places=2)
     cost_price_per_kg: Optional[Decimal] = Field(None, ge=0, max_digits=18, decimal_places=2)
     product_image: Optional[str] = Field(None)
+    unit: Optional[str] = Field(None, max_length=30)
+
+
+class AddUnitModel(BaseModel):
+    name: str = Field(..., min_length=1, max_length=30)
 
 # --- Inventory Models ---
 
@@ -103,6 +109,7 @@ class InventoryItemResponse(BaseModel):
     min_stock_kg: float
     status: str
     image: Optional[str] = None
+    unit: str = "kg"
 
 class InventoryItemsListResponse(BaseModel):
     message: str
@@ -263,6 +270,7 @@ class InvoiceItemModel(BaseModel):
     quantity_kg: float
     price_per_kg: float
     line_total: float
+    unit: str = "kg"  # bills frozen before units existed are kg
 
 class InvoiceSummaryModel(BaseModel):
     subtotal: float

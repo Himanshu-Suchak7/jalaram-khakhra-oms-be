@@ -194,6 +194,7 @@ def get_profit_by_product(
         db.query(
             Products.id.label("product_id"),
             Products.product_name.label("product_name"),
+            Products.unit.label("unit"),
             func.coalesce(func.sum(OrderItems.quantity_kg), 0).label("quantity_sold_kg"),
             func.coalesce(func.sum(OrderItems.line_total), 0).label("revenue"),
             func.coalesce(func.sum(OrderItems.profit), 0).label("profit"),
@@ -202,7 +203,7 @@ def get_profit_by_product(
         .join(Orders, Orders.id == OrderItems.order_id)
         .filter(Orders.order_status == OrderStatus.FULFILLED)
         .filter(OrderItems.profit.isnot(None))
-        .group_by(Products.id, Products.product_name)
+        .group_by(Products.id, Products.product_name, Products.unit)
     )
 
     if start_utc is not None:
@@ -222,6 +223,7 @@ def get_profit_by_product(
                 "product_id": r.product_id,
                 "product_name": r.product_name,
                 "quantity_sold_kg": float(r.quantity_sold_kg or 0),
+                "unit": r.unit,
                 "revenue": round(revenue, 2),
                 "profit": round(profit, 2),
                 "margin_percent": round(margin, 2) if margin is not None else None,

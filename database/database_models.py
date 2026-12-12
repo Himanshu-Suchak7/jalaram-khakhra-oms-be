@@ -68,6 +68,15 @@ class Products(TimeStamp, Base):
     product_image = Column(String(512), nullable=True)
     min_stock_kg = Column(Numeric(10, 2), nullable=False, default=0)
     is_active = Column(Boolean, nullable=False, default=True)
+    # Selling unit ("kg", "piece", "packet", ...). The *_kg columns hold amounts in this unit.
+    unit = Column(String(30), nullable=False, default="kg", server_default="kg")
+
+
+class ProductUnits(TimeStamp, Base):
+    """Units offered in the product form; new ones are added from the form."""
+    __tablename__ = "product_units"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name = Column(String(30), nullable=False, unique=True)
 
 
 class OrderStatus(enum.Enum):
@@ -142,6 +151,8 @@ class OrderItems(TimeStamp, Base):
     line_total = Column(Numeric(12, 2), nullable=False)
     # Precomputed profit for this item line: (price - cost) * quantity
     profit = Column(Numeric(12, 2), nullable=True)
+    # Unit of the product when it was ordered (kept so old orders/bills stay correct).
+    unit = Column(String(30), nullable=False, default="kg", server_default="kg")
 
 
 class InventoryActions(enum.Enum):

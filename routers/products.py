@@ -8,10 +8,10 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from core.logger import get_logger
 from database.database import get_db
-from database.database_models import Products
+from database.database_models import Products, ProductUnits
 from dependencies.auth import get_current_user
 from dependencies.roles import admin_required
-from schemas.pydantic_models import AddProductModel, EditProductModel
+from schemas.pydantic_models import AddProductModel, AddUnitModel, EditProductModel
 from utils.storage import upload_image
 from utils.ttl_cache import TTLCache
 
@@ -91,6 +91,48 @@ def _upload_image_if_present(upload: UploadFile | None) -> str | None:
     return upload_image(upload, folder="products")
 
 
+def _clean_unit(raw) -> str | None:
+    """'  Piece ' -> 'piece'. None/empty -> None."""
+    if raw is None or not isinstance(raw, str):
+        return None
+    name = " ".join(raw.split()).lower()
+    if not name:
+        return None
+    if len(name) > 30:
+        raise HTTPException(status_code=422, detail="Unit name is too long (max 30 characters)")
+    return name
+
+
+def _ensure_unit(db: Session, name: str) -> str:
+    """The unit, added to the list if it is new."""
+    if not db.query(ProductUnits.id).filter(ProductUnits.name == name).first():
+        db.add(ProductUnits(name=name))
+        db.flush()
+    return name
+
+
+@router.get("/units")
+def list_units(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    rows = db.query(ProductUnits.name).order_by(ProductUnits.name.asc()).all()
+    names = [r.name for r in rows]
+    if "kg" not in names:
+        names.insert(0, "kg")
+    return {"units": names}
+
+
+@router.post("/units", status_code=status.HTTP_201_CREATED)
+def add_unit(data: AddUnitModel, db: Session = Depends(get_db), current_user=Depends(admin_required)):
+    name = _clean_unit(data.name)
+    if not name:
+        raise HTTPException(status_code=422, detail="Unit name is required")
+    try:
+        _ensure_unit(db, name)
+        db.commit()
+    except IntegrityError:  # added at the same moment by someone else
+        db.rollback()
+    return {"unit": name}
+
+
 @router.get('/')
 def get_products(
     limit: int = Query(200, ge=1, le=500),
@@ -112,6 +154,7 @@ def get_products(
                 Products.cost_price_per_kg,
                 Products.product_image,
                 Products.is_active,
+                Products.unit,
             )
             .filter(Products.is_active == True)
             .order_by(Products.product_name.asc())
@@ -131,6 +174,7 @@ def get_products(
                 else None,
                 "image": product.product_image,
                 "is_active": product.is_active,
+                "unit": product.unit,
             }
             for product in rows
         ]
@@ -153,6 +197,7 @@ async def add_product(request: Request, db: Session = Depends(get_db), current_u
         product_price = data.product_price
         cost_price = _validate_cost(data.cost_price_per_kg, required=True)
         product_image = data.product_image
+        unit = _clean_unit(data.unit)
     else:
         form = await request.form()
         raw_name = form.get("name") or form.get("product_name")
@@ -170,10 +215,9 @@ async def add_product(request: Request, db: Session = Depends(get_db), current_u
             product_image = _upload_image_if_present(upload)
         elif isinstance(raw_image, str) and raw_image.strip():
             product_image = raw_image.strip()
+        unit = _clean_unit(form.get("unit"))
 
-        if not product_image:
-            raise HTTPException(status_code=422, detail="Product image is required")
-
+    # Photo is optional: the app shows the Jalaram Bapa picture when there is none.
     existing_product = db.query(Products).filter(Products.product_name.ilike(product_name)).first()
 
     if existing_product:
@@ -184,7 +228,8 @@ async def add_product(request: Request, db: Session = Depends(get_db), current_u
         product_name=product_name,
         price_per_kg=product_price,
         cost_price_per_kg=cost_price,
-        product_image=product_image
+        product_image=product_image or None,
+        unit=_ensure_unit(db, unit or "kg"),
     )
 
     try:
@@ -206,6 +251,7 @@ async def add_product(request: Request, db: Session = Depends(get_db), current_u
             "cost_price_per_kg": product.cost_price_per_kg,
             "product_image": product.product_image,
             "is_active": product.is_active,
+            "unit": product.unit,
         }
     }
 
@@ -232,6 +278,7 @@ async def edit_product(product_id: str, request: Request, db: Session = Depends(
         product_price = data.product_price
         cost_price = _validate_cost(data.cost_price_per_kg, required=False)
         product_image = data.product_image
+        unit = _clean_unit(data.unit)
     else:
         form = await request.form()
         raw_name = form.get("name") or form.get("product_name")
@@ -249,6 +296,7 @@ async def edit_product(product_id: str, request: Request, db: Session = Depends(
             product_image = _upload_image_if_present(upload)
         elif isinstance(raw_image, str) and raw_image.strip():
             product_image = raw_image.strip()
+        unit = _clean_unit(form.get("unit"))
 
     if product_name is not None:
         existing = db.query(Products).filter(
@@ -273,6 +321,9 @@ async def edit_product(product_id: str, request: Request, db: Session = Depends(
     if product_image is not None:
         product.product_image = product_image
 
+    if unit is not None:
+        product.unit = _ensure_unit(db, unit)
+
     try:
         db.commit()
         db.refresh(product)
@@ -291,6 +342,7 @@ async def edit_product(product_id: str, request: Request, db: Session = Depends(
             "product_name": product.product_name,
             "product_price": product.price_per_kg,
             "cost_price_per_kg": product.cost_price_per_kg,
+            "unit": product.unit,
         }
     }
 
