@@ -1,4 +1,4 @@
-import makeWASocket, {Browsers, DisconnectReason, makeCacheableSignalKeyStore} from "baileys";
+import makeWASocket, {Browsers, DisconnectReason, isJidBroadcast, isJidGroup, isJidNewsletter, makeCacheableSignalKeyStore} from "baileys";
 import QRCode from "qrcode";
 import pino from "pino";
 import {useDbAuthState} from "./auth-state.js";
@@ -38,6 +38,9 @@ export async function connect() {
             syncFullHistory: false,
             shouldSyncHistoryMessage: () => false,
             generateHighQualityLinkPreview: false,
+            // Only sends bills: skip groups, status updates and channels (their messages cannot be
+            // decrypted without history sync and only fill the log with "no sender key record").
+            shouldIgnoreJid: (jid) => Boolean(isJidGroup(jid) || isJidBroadcast(jid) || isJidNewsletter(jid)),
         });
         wa.sock = sock;
 
