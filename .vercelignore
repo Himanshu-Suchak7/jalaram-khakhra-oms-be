@@ -1,2 +1,12 @@
 # The WhatsApp service (whatsapp/) runs on Render, not on Vercel.
 whatsapp/
+# Local env files never go to Vercel (production uses project env vars).
+.env
+.env.*
+# Local file storage (development only).
+uploads/
+# Tests and operator scripts are not part of the API.
+tests/
+scripts/
+logs/
+.idea/

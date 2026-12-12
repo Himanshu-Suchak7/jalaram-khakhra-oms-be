@@ -1,3 +1,7 @@
+import sys
+from urllib.parse import urlsplit
+
+# Same configuration (and the same local/production guards) as the FastAPI app.
 from settings import settings
 from logging.config import fileConfig
 
@@ -12,7 +16,29 @@ from database.database_models import Base
 # access to the values within the .ini file in use.
 config = context.config
 alembic_url = settings.DIRECT_DATABASE_URL or settings.DATABASE_URL
-config.set_main_option("sqlalchemy.url", alembic_url)
+# "%" must be doubled for the ini-style config (URL-encoded passwords contain it).
+config.set_main_option("sqlalchemy.url", alembic_url.replace("%", "%%"))
+
+# Say which database this run targets (host and name only, never the password).
+_target = urlsplit(alembic_url)
+print(
+    f"alembic: APP_ENV={settings.APP_ENV} target={_target.hostname}:{_target.port or 5432}{_target.path}",
+    file=sys.stderr,
+)
+
+# Tables that live in the database but are not managed by Alembic.
+# wa_auth is created by the whatsapp/ service (src/db.js); without this, autogenerate
+# would propose dropping it (and the WhatsApp login with it).
+EXTERNALLY_MANAGED_TABLES = {"wa_auth"}
+
+
+def include_object(object, name, type_, reflected, compare_to):
+    if type_ == "table" and name in EXTERNALLY_MANAGED_TABLES:
+        return False
+    table = getattr(object, "table", None)
+    if table is not None and table.name in EXTERNALLY_MANAGED_TABLES:
+        return False  # its indexes / constraints / columns
+    return True
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.
@@ -47,6 +73,7 @@ def run_migrations_offline() -> None:
     context.configure(
         url=url,
         target_metadata=target_metadata,
+        include_object=include_object,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
     )
@@ -70,7 +97,9 @@ def run_migrations_online() -> None:
 
     with connectable.connect() as connection:
         context.configure(
-            connection=connection, target_metadata=target_metadata
+            connection=connection,
+            target_metadata=target_metadata,
+            include_object=include_object,
         )
 
         with context.begin_transaction():

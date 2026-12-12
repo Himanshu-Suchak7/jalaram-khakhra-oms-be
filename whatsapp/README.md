@@ -40,17 +40,27 @@ Phone numbers: 10 digits get `91` added; spaces, `+` and a leading `0` are remov
 
 ```bash
 npm install
-cp .env.example .env      # fill DATABASE_URL and WA_GATEWAY_SECRET
-npm run dev               # http://localhost:8100
+cp .env.local.example .env.local   # local PostgreSQL only; fill the placeholders
+npm run dev                        # loads .env.local; http://localhost:8100
 ```
 
-In the backend `.env`, set `WA_GATEWAY_URL=http://localhost:8100` and the **same**
-`WA_GATEWAY_SECRET`.
+`src/env.js` runs first and refuses to start unless `DATABASE_URL` is this PC's PostgreSQL
+(development), or refuses localhost on Render (production; Render sets `RENDER=true`).
+`npm start` (production) loads no file: Render injects the variables
+(see `.env.production.example`).
+
+**Never run this service against the live database from your PC, and never scan with the shop
+phone locally.** Two copies on the same `wa_auth` knock each other offline and can lose the
+WhatsApp login. Use a separate test WhatsApp account.
+
+In the backend `.env.local`, set `WA_GATEWAY_URL=http://localhost:8100` and the **same**
+`WA_GATEWAY_SECRET` (both are empty by default, so WhatsApp is off locally).
 Then open the app → Settings → Shop WhatsApp → Connect.
 
 | Variable | |
 |---|---|
-| `DATABASE_URL` | Supabase Postgres (the same database as the backend) |
+| `APP_ENV` | `development` (local) or `production`; defaults to production on Render |
+| `DATABASE_URL` | Local: `postgresql://postgres:<LOCAL_PASSWORD>@localhost:5432/oms-dev`. Render: the Supabase session pooler |
 | `WA_GATEWAY_SECRET` | 24+ random characters, the same value as the backend. Generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` |
 | `PORT` | Default 8100 (Render sets this itself) |
 | `LOG_LEVEL` | `warn` by default |

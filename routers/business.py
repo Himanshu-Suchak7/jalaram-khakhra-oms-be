@@ -12,7 +12,7 @@ from database.database import get_db
 from database.database_models import BusinessSettings
 from dependencies.auth import get_current_user
 from dependencies.roles import admin_required
-from utils.storage import upload_image_to_supabase
+from utils.storage import upload_image
 from utils.ttl_cache import TTLCache
 
 logger = get_logger(__name__)
@@ -77,8 +77,8 @@ def create_business(
     if upi_qr_image.content_type not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(status_code=400, detail="Invalid image type")
 
-    # Saving QR Code Image to Supabase
-    qr_url = upload_image_to_supabase(upi_qr_image, folder="qr-codes")
+    # Saving QR Code Image to file storage
+    qr_url = upload_image(upi_qr_image, folder="qr-codes")
 
     business = BusinessSettings(
         business_name=business_name,
@@ -159,8 +159,8 @@ def update_business(
                     detail="Invalid QR image type",
                 )
 
-            # Save QR to Supabase
-            business.upi_qr_image = upload_image_to_supabase(upi_qr_image, folder="qr-codes")
+            # Save QR to file storage
+            business.upi_qr_image = upload_image(upi_qr_image, folder="qr-codes")
 
     if tax_rate is not None:
         business.tax_rate = tax_rate

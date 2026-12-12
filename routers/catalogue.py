@@ -12,7 +12,6 @@ import json
 import re
 from datetime import datetime, timedelta, timezone
 
-import requests
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 from sqlalchemy import func
@@ -25,7 +24,7 @@ from database.database_models import (
 )
 from dependencies.auth import get_current_user
 from utils.pdf_generator import generate_catalogue_pdf_content
-from utils.storage import check_invoice_exists, upload_pdf_bytes
+from utils.storage import is_valid_pdf, read_cached_pdf, save_pdf
 
 logger = get_logger(__name__)
 
@@ -217,17 +216,15 @@ def catalogue_pdf_bytes(db: Session) -> bytes:
     fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:10]
     storage_name = f"catalogue-{fingerprint}.pdf"
 
-    existing_url = check_invoice_exists(storage_name, folder="catalogue")
-    if existing_url:
-        resp = requests.get(existing_url, timeout=20)
-        if resp.ok and resp.content.startswith(b"%PDF"):
-            return resp.content
+    cached = read_cached_pdf(storage_name, folder="catalogue")  # None if missing or invalid
+    if cached:
+        return cached
 
     pdf_bytes = generate_catalogue_pdf_content(data)
-    if not pdf_bytes:
+    if not is_valid_pdf(pdf_bytes):
         raise HTTPException(status_code=500, detail="Failed to make the catalogue PDF")
     try:
-        upload_pdf_bytes(pdf_bytes, storage_name, folder="catalogue")
+        save_pdf(pdf_bytes, storage_name, folder="catalogue")
     except Exception as e:
         logger.error(f"Failed to save catalogue PDF: {e}")
     return pdf_bytes

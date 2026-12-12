@@ -4,7 +4,6 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 
-import requests
 from fastapi import APIRouter, Query, Depends, HTTPException, status
 from fastapi.responses import Response
 from sqlalchemy import func, or_
@@ -23,7 +22,7 @@ from schemas.pydantic_models import OrdersListResponse, InvoiceResponse, CreateO
 from utils.generate_order_number import generate_order_number
 from utils.generate_invoice_number import generate_invoice_number
 from utils.pdf_generator import generate_invoice_pdf_content
-from utils.storage import upload_pdf_bytes, check_invoice_exists
+from utils.storage import is_valid_pdf, read_cached_pdf, save_pdf
 from utils.money import money
 from utils.timezone import IST
 
@@ -730,20 +729,18 @@ def invoice_pdf_bytes(db: Session, order: Orders) -> tuple[bytes, str]:
     download_filename = f"{doc_name}.pdf"
     storage_filename = f"{doc_name}-{fingerprint}.pdf"
 
-    existing_url = check_invoice_exists(storage_filename)
-    if existing_url:
-        logger.info(f"Found existing PDF in storage: {existing_url}")
-        resp = requests.get(existing_url, timeout=20)
-        if resp.ok:
-            return resp.content, download_filename
+    cached = read_cached_pdf(storage_filename, folder="invoices")
+    if cached:
+        logger.info(f"Found existing PDF in storage: invoices/{storage_filename}")
+        return cached, download_filename
 
     pdf_bytes = generate_invoice_pdf_content(invoice_data)
-    if not pdf_bytes:
+    if not is_valid_pdf(pdf_bytes):
         raise HTTPException(status_code=500, detail="Failed to generate PDF")
 
     try:
-        public_url = upload_pdf_bytes(pdf_bytes, storage_filename)
-        logger.info(f"New PDF generated and uploaded: {public_url}")
+        stored_path = save_pdf(pdf_bytes, storage_filename, folder="invoices")
+        logger.info(f"New PDF generated and cached: {stored_path}")
     except Exception as e:
         logger.error(f"Failed to upload PDF: {str(e)}")
 

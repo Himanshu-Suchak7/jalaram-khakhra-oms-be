@@ -12,7 +12,7 @@ from database.database_models import Products
 from dependencies.auth import get_current_user
 from dependencies.roles import admin_required
 from schemas.pydantic_models import AddProductModel, EditProductModel
-from utils.storage import upload_image_to_supabase
+from utils.storage import upload_image
 from utils.ttl_cache import TTLCache
 
 logger = get_logger(__name__)
@@ -88,7 +88,7 @@ def _upload_image_if_present(upload: UploadFile | None) -> str | None:
             status_code=400,
             detail="Invalid image type. Allowed: png, jpg, jpeg, webp",
         )
-    return upload_image_to_supabase(upload, folder="products")
+    return upload_image(upload, folder="products")
 
 
 @router.get('/')

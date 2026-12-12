@@ -14,13 +14,70 @@ Features and plans live in the frontend repo:
 ```powershell
 python -m venv .venv
 .venv\Scripts\activate
-pip install -r requirements-dev.txt
-python -m playwright install chromium
-alembic upgrade head
+pip install -r requirements.txt
+copy .env.local.example .env.local                 # then fill the placeholders
+alembic upgrade head                               # local database "oms-dev" only
 uvicorn main:app --reload --port 8000              # add --host 0.0.0.0 to test from phones
 ```
 
-## Environment (`.env`, never committed; see `.env.example`)
+## Environments
+
+| | Development (your PC) | Production (Vercel) |
+|---|---|---|
+| Chosen by | `APP_ENV` unset and not on Vercel, or `APP_ENV=development` | `VERCEL` is set, or `APP_ENV=production` |
+| Config from | `.env.local` (real env vars override it) | Vercel project env vars only; no file is read |
+| Template | `.env.local.example` | `.env.production.example` |
+
+`settings.py` refuses to start when the config could reach the wrong place:
+- **development:** `DATABASE_URL` (and `DIRECT_DATABASE_URL`, if set) must be localhost;
+  `SUPABASE_*` keys must be empty (no storage locally yet); `FRONTEND_BASE_URL`,
+  `PDF_RENDER_URL` and `WA_GATEWAY_URL` must be this PC or the home network. WhatsApp is off
+  by default (`WA_GATEWAY_URL` empty).
+- **production:** `DATABASE_URL` and `DIRECT_DATABASE_URL` must not be localhost.
+
+Alembic and `scripts/` import the same settings, so the same rules apply to migrations.
+
+## File storage (`utils/storage.py`)
+
+Routers call `upload_image`, `save_pdf`, `read_cached_pdf` (and `delete_file`). The provider
+comes from `APP_ENV`, never guessed:
+
+| | Development | Production |
+|---|---|---|
+| Provider | `LocalStorage`: files in `LOCAL_STORAGE_DIR` (default `uploads/`, gitignored) | `SupabaseStorage`: images in `SUPABASE_BUCKET` (public), PDFs in `SUPABASE_DOCUMENTS_BUCKET` (private; unset = same bucket, the Seoul layout) |
+| Image URLs saved in the DB | `LOCAL_STORAGE_BASE_URL/<folder>/<uuid>.<ext>` (default `http://localhost:8000/uploads/...`) | Supabase public URL (unchanged) |
+| Network | none (never contacts Supabase) | Supabase only |
+| Missing config | n/a | uploads answer **503**, PDF cache is skipped; **never** falls back to local files |
+| PDF reads | local file | authenticated download with the service role key; a private bucket is never read by public URL |
+| Private bucket without `SUPABASE_SERVICE_ROLE_KEY` | n/a | refused (503); the anon key is never used for it |
+
+Folders: `products/`, `profile-pictures/`, `qr-codes/` (public images) and `invoices/`,
+`catalogue/` (generated PDFs, a cache keyed by a content fingerprint).
+
+The PDF cache treats an empty or broken stored PDF (no `%PDF-` header or no `%%EOF` marker) as a
+miss. A newly generated PDF is validated before it is stored. It replaces a broken entry but
+never a valid one.
+
+Locally the API serves only the three image folders at `/uploads/<folder>/<file>`
+(`routers/local_files.py`, mounted in development only). Bills and the catalogue are never
+served by URL: the app reads them through the logged-in endpoints.
+
+Both providers enforce the same rules (`utils/storage_backends/base.py`):
+- paths are exactly `<known folder>/<one safe file name>`: no `..`, slashes, backslashes,
+  colons, hidden or Windows device names, and the resolved file must stay inside its folder;
+- images: png / jpeg / webp only, checked by their **bytes** (not the browser's label), up to
+  `MAX_UPLOAD_BYTES` (10 MB); PDFs only in `invoices/` and `catalogue/`;
+- anything else (svg, html, exe, scripts) is rejected with 400.
+
+Tests (no extra packages, Supabase mocked):
+
+```powershell
+python -m unittest discover -s tests -t . -v
+```
+To run Alembic against a production database from your PC, set the variables in the shell
+(not in a file) with `APP_ENV=production`.
+
+## Environment variables (real values never committed)
 
 | Variable | Used for |
 |---|---|

@@ -1,3 +1,5 @@
+// Must stay the first import: refuses to start if the environment could reach the wrong database.
+import {APP_ENV} from "./env.js";
 import http from "node:http";
 import crypto from "node:crypto";
 import {databaseHost, initDb} from "./db.js";
@@ -106,7 +108,7 @@ http.createServer(async (req, res) => {
         send(res, e.status || 500, {detail: e.status ? e.message : "WhatsApp service error"});
     }
 }).listen(PORT, async () => {
-    console.log(`oms-whatsapp listening on :${PORT}`);
+    console.log(`oms-whatsapp listening on :${PORT} (APP_ENV=${APP_ENV})`);
     try {
         await initDb();
     } catch (e) {

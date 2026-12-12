@@ -3,7 +3,8 @@
 # ======================
 .env
 .env.*
-!.env.example
+!.env.local.example
+!.env.production.example
 
 # ======================
 # Python cache / build
@@ -50,3 +51,8 @@ alembic/versions/*.pyc
 .codex
 # WhatsApp service (Node)
 whatsapp/node_modules/
+
+# ======================
+# Local file storage (development; production uses Supabase)
+# ======================
+uploads/

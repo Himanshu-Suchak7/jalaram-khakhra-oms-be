@@ -15,7 +15,7 @@ from dependencies.auth import get_current_user
 from dependencies.roles import admin_required
 from schemas.pydantic_models import CreateUserModel, UpdateUserRoleModel, ChangePasswordModel, EditUserProfileModel
 from utils.security import hash_password
-from utils.storage import upload_image_to_supabase
+from utils.storage import upload_image
 from utils.ttl_cache import TTLCache
 
 logger = get_logger(__name__)
@@ -184,8 +184,8 @@ def edit_profile(name: str | None = Form(None),
                 detail="Invalid image type. Allowed: png, jpg, jpeg, webp",
             )
 
-        # Upload to Supabase
-        user.profile_picture = upload_image_to_supabase(profile_picture, folder="profile-pictures")
+        # Upload to file storage (local in development, Supabase in production)
+        user.profile_picture = upload_image(profile_picture, folder="profile-pictures")
 
     db.commit()
     db.refresh(user)

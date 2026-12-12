@@ -1,9 +1,9 @@
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from starlette.middleware.cors import CORSMiddleware
 
 from routers import auth, users, customers, business, products, orders, inventory, dashboard, profit, whatsapp, catalogue
-from settings import settings
+from settings import settings, DEVELOPMENT
 from utils.ttl_cache import clear_all_caches
 
 app = FastAPI()
@@ -20,6 +20,12 @@ app.include_router(profit.router)
 app.include_router(whatsapp.router)
 app.include_router(catalogue.router)
 
+# Local file storage is served by the API only in development (production uses Supabase URLs).
+if settings.APP_ENV == DEVELOPMENT:
+    from routers import local_files
+
+    app.include_router(local_files.router)
+
 
 @app.get("/")
 def greet():
@@ -31,6 +37,17 @@ def greet():
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon():
     return Response(status_code=204)
+
+
+MAINTENANCE_MESSAGE = "The app is being updated. Please try again in a few minutes."
+
+
+@app.middleware("http")
+async def maintenance_freeze(request: Request, call_next):
+    # Registered before CORS so CORS wraps it: the browser can read the 503 and its message.
+    if settings.MAINTENANCE_MODE and request.method != "OPTIONS" and request.url.path != "/":
+        return JSONResponse({"detail": MAINTENANCE_MESSAGE}, status_code=503, headers={"Retry-After": "300"})
+    return await call_next(request)
 
 
 app.add_middleware(
