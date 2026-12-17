@@ -195,6 +195,8 @@ async def create_tenant(
             )
             db.add(user)
             db.flush()
+        elif not user.is_active:
+            user.is_active = True
         db.add(
             TenantMemberships(
                 tenant_id=tenant.id,
@@ -392,7 +394,8 @@ def list_tenant_members(
                 "phone_number": u.phone_number,
                 "email": u.email,
                 "role": m.role.value,
-                "is_active": bool(m.is_active),
+                "is_active": bool(m.is_active and u.is_active),
+                "membership_is_active": bool(m.is_active),
                 "user_is_active": bool(u.is_active),
                 "created_at": m.created_at.isoformat() if m.created_at else None,
             }
@@ -435,6 +438,8 @@ def add_tenant_member(
         db.add(user)
         db.flush()
         created_new_user = True
+    elif not user.is_active:
+        user.is_active = True
 
     existing = (
         db.query(TenantMemberships)
@@ -476,7 +481,8 @@ def add_tenant_member(
             "name": user.name,
             "phone_number": user.phone_number,
             "role": membership.role.value,
-            "is_active": bool(membership.is_active),
+            "is_active": bool(membership.is_active and user.is_active),
+            "user_is_active": bool(user.is_active),
         },
     }
 
@@ -522,6 +528,9 @@ def update_tenant_member(
 
     membership.role = new_role
     membership.is_active = new_active
+    user = db.query(Users).filter(Users.id == user_id).first()
+    if new_active and user and not user.is_active:
+        user.is_active = True
     record_audit_log(
         db,
         action="membership.update",
@@ -538,7 +547,8 @@ def update_tenant_member(
             "membership_id": str(membership.id),
             "user_id": str(user_id),
             "role": membership.role.value,
-            "is_active": bool(membership.is_active),
+            "is_active": bool(membership.is_active and (user.is_active if user else True)),
+            "user_is_active": bool(user.is_active if user else True),
         },
     }
 

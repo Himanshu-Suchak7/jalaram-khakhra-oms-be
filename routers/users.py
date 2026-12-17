@@ -100,6 +100,9 @@ def create_user(
 
     if existing_user:
         # Attach existing global user without overwriting their global password/profile.
+        # If this was a legacy soft-deleted account with no active workspaces, reactivate it.
+        if not existing_user.is_active and not _user_tenants(db, existing_user.id):
+            existing_user.is_active = True
         existing_membership = (
             db.query(TenantMemberships)
             .filter(
