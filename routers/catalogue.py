@@ -1,10 +1,5 @@
 """
-Product catalogue PDF: every active product with its photo, name and a short line that
-sells it. No prices and no stock: customers ask for today's rate on WhatsApp.
-
-The PDF is made by the frontend renderer (same as bills) and cached in storage by a
-fingerprint of its contents, so it is only re-made when a product, photo or the
-business details change.
+Product catalogue PDF (tenant-scoped): every active product with its photo, name and tagline.
 """
 
 import hashlib
@@ -20,9 +15,14 @@ from sqlalchemy.orm import Session
 from core.logger import get_logger
 from database.database import get_db
 from database.database_models import (
-    BusinessSettings, OrderItems, Orders, OrderStatus, Products, WhatsAppMessages,
+    BusinessSettings,
+    OrderItems,
+    Orders,
+    OrderStatus,
+    Products,
+    WhatsAppMessages,
 )
-from dependencies.auth import get_current_user
+from dependencies.auth import TenantContext, get_tenant_context
 from utils.pdf_generator import generate_catalogue_pdf_content
 from utils.storage import is_valid_pdf, read_cached_pdf, save_pdf
 
@@ -30,14 +30,11 @@ logger = get_logger(__name__)
 
 router = APIRouter(prefix="/catalogue", tags=["catalogue"])
 
-CATALOGUE_FILE_NAME = "Jalaram-Khakhra-Catalogue.pdf"
-CATALOGUE_TEMPLATE_VERSION = 1
+CATALOGUE_FILE_NAME = "Product-Catalogue.pdf"
+CATALOGUE_TEMPLATE_VERSION = 2
 
-# What is true about the khakhra (confirmed by the owner, 2026-12-07). Only shown for khakhra.
-HIGHLIGHTS = ["Handmade", "Crispy", "Wheat flour", "15+ flavours"]
+HIGHLIGHTS = ["Handmade", "Quality", "Fresh"]
 
-# Product types, matched on words in the name. Each section has its own honest lines:
-# "wheat flour, roasted" is only ever said about khakhra.
 SECTIONS = [
     ("khakhra", "Khakhra", ("khakhra", "khakra")),
     ("chakri", "Spring Chakri", ("chakri", "chakli")),
@@ -45,7 +42,7 @@ SECTIONS = [
     ("patra", "Patra", ("patra", "patrel")),
     ("chikki", "Candy Chikki", ("chikki",)),
 ]
-OTHER_SECTION = ("other", "More snacks")
+OTHER_SECTION = ("other", "Products")
 
 KHAKHRA_LINES = [
     (("methi", "fenugreek"), "Fresh methi, rolled thin and roasted crisp. The everyday favourite."),
@@ -76,7 +73,7 @@ CHAKRI_DEFAULT = "Crunchy spring chakri, the perfect fun snack."
 OTHER_DEFAULT = {
     "mathiya": "Crispy mathiya puri, a classic Gujarati tea-time snack.",
     "patra": "Classic Gujarati patra, spiced and full of flavour.",
-    "other": "A tasty snack from our kitchen.",
+    "other": "Quality item from our catalogue.",
 }
 
 BESTSELLER_DAYS = 90
@@ -113,13 +110,11 @@ def tagline_for(name: str, section: str = None) -> str:
 
 
 def display_name(name: str) -> str:
-    """'CANDY CHIKKI TUTI FUTI' -> 'Candy Chikki Tuti Futi'; leaves normal names alone."""
     words = name.split()
     return " ".join(w.capitalize() if (w.isupper() and len(w) > 1) or w.islower() else w for w in words)
 
 
 def split_size(name: str) -> tuple[str, str | None]:
-    """'Spring chakri Cheese flavour 200gm' -> ('Spring chakri Cheese flavour', '200 gm')."""
     m = SIZE_RE.search(name)
     if not m:
         return name.strip(), None
@@ -134,21 +129,36 @@ def _size_grams(size: str) -> float:
     return float(n) * (1000 if unit == "kg" else 1)
 
 
-def catalogue_data(db: Session) -> dict:
-    business = db.query(BusinessSettings).first()
+def _catalogue_filename(business_name: str | None) -> str:
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", (business_name or "").strip()).strip("-")
+    return f"{slug}-Catalogue.pdf" if slug else CATALOGUE_FILE_NAME
+
+
+def catalogue_data(db: Session, tenant_id=None) -> dict:
+    bq = db.query(BusinessSettings)
+    pq = db.query(Products).filter(Products.is_active.is_(True))
+    if tenant_id is not None:
+        bq = bq.filter(BusinessSettings.tenant_id == tenant_id)
+        pq = pq.filter(Products.tenant_id == tenant_id)
+
+    business = bq.first()
     if not business:
         raise HTTPException(status_code=404, detail="Business settings not found")
 
-    products = db.query(Products).filter(Products.is_active.is_(True)).order_by(Products.product_name).all()
+    products = pq.order_by(Products.product_name).all()
     if not products:
         raise HTTPException(status_code=422, detail="Add products first")
 
     since = datetime.now(timezone.utc) - timedelta(days=BESTSELLER_DAYS)
-    top = (
+    top_q = (
         db.query(OrderItems.product_id, func.sum(OrderItems.quantity_kg).label("kg"))
         .join(Orders, Orders.id == OrderItems.order_id)
         .filter(Orders.order_status == OrderStatus.FULFILLED, Orders.created_at >= since)
-        .group_by(OrderItems.product_id)
+    )
+    if tenant_id is not None:
+        top_q = top_q.filter(Orders.tenant_id == tenant_id, OrderItems.tenant_id == tenant_id)
+    top = (
+        top_q.group_by(OrderItems.product_id)
         .order_by(func.sum(OrderItems.quantity_kg).desc())
         .limit(BESTSELLER_COUNT)
         .all()
@@ -156,7 +166,6 @@ def catalogue_data(db: Session) -> dict:
     bestsellers = {row.product_id for row in top if row.kg and row.kg > 0}
     new_since = datetime.now(timezone.utc) - timedelta(days=NEW_DAYS)
 
-    # One card per product, with pack sizes merged ("Cheese 200gm" + "Cheese 1kg").
     cards: dict[str, dict] = {}
     for p in products:
         base, size = split_size(p.product_name)
@@ -200,23 +209,25 @@ def catalogue_data(db: Session) -> dict:
 
     return {
         "v": CATALOGUE_TEMPLATE_VERSION,
+        "tenant_id": str(tenant_id) if tenant_id else None,
         "business": {
             "name": business.business_name,
             "address": business.business_address,
             "phone": business.business_phone_number,
+            "logo_url": business.logo_url,
         },
         "highlights": HIGHLIGHTS,
         "sections": sections,
     }
 
 
-def catalogue_pdf_bytes(db: Session) -> bytes:
-    """The catalogue PDF, re-made only when its contents change."""
-    data = catalogue_data(db)
+def catalogue_pdf_bytes(db: Session, tenant_id=None) -> bytes:
+    """The tenant's catalogue PDF, re-made only when its contents change."""
+    data = catalogue_data(db, tenant_id) if tenant_id is not None else catalogue_data(db)
     fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:10]
     storage_name = f"catalogue-{fingerprint}.pdf"
 
-    cached = read_cached_pdf(storage_name, folder="catalogue")  # None if missing or invalid
+    cached = read_cached_pdf(storage_name, folder="catalogue", tenant_id=tenant_id)
     if cached:
         return cached
 
@@ -224,9 +235,9 @@ def catalogue_pdf_bytes(db: Session) -> bytes:
     if not is_valid_pdf(pdf_bytes):
         raise HTTPException(status_code=500, detail="Failed to make the catalogue PDF")
     try:
-        save_pdf(pdf_bytes, storage_name, folder="catalogue")
+        save_pdf(pdf_bytes, storage_name, folder="catalogue", tenant_id=tenant_id)
     except Exception as e:
-        logger.error(f"Failed to save catalogue PDF: {e}")
+        logger.error("Failed to save catalogue PDF: %s", e)
     return pdf_bytes
 
 
@@ -234,14 +245,15 @@ def phone_digits(phone: str | None) -> str:
     return re.sub(r"\D", "", phone or "")
 
 
-def catalogue_sends_for_phone(db: Session, phone: str | None, limit: int = 5) -> list[dict]:
-    """Catalogues sent to this number (matched on the last 10 digits), newest first."""
+def catalogue_sends_for_phone(db: Session, tenant_id, phone: str | None, limit: int = 5) -> list[dict]:
+    """Catalogues sent to this number within the tenant, newest first."""
     last10 = phone_digits(phone)[-10:]
     if len(last10) < 10:
         return []
     rows = (
         db.query(WhatsAppMessages)
         .filter(
+            WhatsAppMessages.tenant_id == tenant_id,
             WhatsAppMessages.kind == "catalogue",
             WhatsAppMessages.status.notin_(["sending", "failed"]),
             func.regexp_replace(WhatsAppMessages.phone, r"\D", "", "g").like(f"%{last10}"),
@@ -257,8 +269,15 @@ def catalogue_sends_for_phone(db: Session, phone: str | None, limit: int = 5) ->
 
 
 @router.get("/pdf")
-def download_catalogue(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    pdf_bytes = catalogue_pdf_bytes(db)
-    return Response(content=pdf_bytes, media_type="application/pdf", headers={
-        "Content-Disposition": f"attachment; filename={CATALOGUE_FILE_NAME}",
-    })
+def download_catalogue(
+    db: Session = Depends(get_db),
+    current_user: TenantContext = Depends(get_tenant_context),
+):
+    business = db.query(BusinessSettings).filter(BusinessSettings.tenant_id == current_user.tenant_id).first()
+    filename = _catalogue_filename(business.business_name if business else current_user.tenant_name)
+    pdf_bytes = catalogue_pdf_bytes(db, current_user.tenant_id)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )

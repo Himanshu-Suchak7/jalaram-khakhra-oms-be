@@ -29,7 +29,7 @@ print(
 # Tables that live in the database but are not managed by Alembic.
 # wa_auth is created by the whatsapp/ service (src/db.js); without this, autogenerate
 # would propose dropping it (and the WhatsApp login with it).
-EXTERNALLY_MANAGED_TABLES = {"wa_auth"}
+EXTERNALLY_MANAGED_TABLES = {"wa_auth", "wa_session_auth"}
 
 
 def include_object(object, name, type_, reflected, compare_to):

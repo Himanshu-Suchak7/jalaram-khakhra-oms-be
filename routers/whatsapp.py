@@ -1,8 +1,5 @@
-"""Shop WhatsApp: link the shop's number once (admin), then anyone sends bills from it.
+"""Tenant-isolated WhatsApp router: every business links and sends from its own session."""
 
-The actual WhatsApp connection runs in the separate whatsapp/ service (on Render) (it must stay
-online, which serverless hosting can't do). This router is the only thing that talks to it.
-"""
 import base64
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -16,16 +13,24 @@ from sqlalchemy.orm import Session
 
 from core.logger import get_logger
 from database.database import get_db
-from database.database_models import Users, WhatsAppMessages
-from dependencies.auth import get_current_user
+from database.database_models import (
+    BusinessSettings,
+    TenantWhatsAppSessions,
+    Users,
+    WhatsAppMessages,
+)
+from dependencies.auth import TenantContext, get_tenant_context
 from dependencies.roles import admin_required
-from routers.catalogue import CATALOGUE_FILE_NAME, catalogue_pdf_bytes, phone_digits
+from routers.catalogue import _catalogue_filename, catalogue_pdf_bytes, phone_digits
 from routers.orders import _get_order_or_404, invoice_pdf_bytes
 from settings import settings
+from utils.audit import record_audit_log
 
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/whatsapp", tags=["whatsapp"])
+
+CATALOGUE_COOLDOWN = timedelta(minutes=10)
 
 
 class PairRequest(BaseModel):
@@ -36,23 +41,70 @@ class SendBillRequest(BaseModel):
     caption: Optional[str] = Field(default=None, max_length=1000)
 
 
+class SendCatalogueRequest(BaseModel):
+    phone: str = Field(min_length=10, max_length=20)
+
+
+class SendDocumentRequest(BaseModel):
+    phone: str = Field(min_length=10, max_length=20)
+    pdf_base64: str = Field(min_length=10)
+    file_name: str = Field(default="document.pdf", max_length=120)
+    caption: Optional[str] = Field(default=None, max_length=1000)
+
+
 def _configured() -> bool:
     return bool(settings.WA_GATEWAY_URL and settings.WA_GATEWAY_SECRET)
 
 
-def _gateway(method: str, path: str, json: Optional[dict] = None, timeout: float = 20) -> dict:
+def _get_or_create_session(db: Session, tenant_id: uuid.UUID) -> TenantWhatsAppSessions:
+    session_row = (
+        db.query(TenantWhatsAppSessions)
+        .filter(TenantWhatsAppSessions.tenant_id == tenant_id)
+        .first()
+    )
+    if not session_row:
+        session_row = TenantWhatsAppSessions(
+            tenant_id=tenant_id,
+            session_key=f"tenant-{tenant_id}",
+            status="idle",
+        )
+        db.add(session_row)
+        db.commit()
+        db.refresh(session_row)
+    return session_row
+
+
+def _require_whatsapp_enabled(ctx: TenantContext) -> None:
+    if not ctx.whatsapp_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="WhatsApp is disabled for this workspace",
+        )
+
+
+def _gateway(
+    method: str,
+    session_key: str,
+    action_path: str,
+    json: Optional[dict] = None,
+    timeout: float = 20,
+) -> dict:
     if not _configured():
         raise HTTPException(status_code=503, detail="WhatsApp service is not set up")
+    url = f"{settings.WA_GATEWAY_URL.rstrip('/')}/sessions/{session_key}{action_path}"
     try:
         resp = httpx.request(
             method,
-            settings.WA_GATEWAY_URL.rstrip("/") + path,
+            url,
             json=json,
-            headers={"x-gateway-secret": settings.WA_GATEWAY_SECRET},
+            headers={
+                "x-gateway-secret": settings.WA_GATEWAY_SECRET,
+                "x-session-key": session_key,
+            },
             timeout=timeout,
         )
     except httpx.HTTPError as e:
-        logger.error(f"WhatsApp service unreachable: {e}")
+        logger.error("WhatsApp service unreachable: %s", e)
         raise HTTPException(status_code=503, detail="WhatsApp service is not reachable")
     data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
     if resp.status_code >= 400:
@@ -61,37 +113,127 @@ def _gateway(method: str, path: str, json: Optional[dict] = None, timeout: float
 
 
 @router.get("/status")
-def wa_status(current_user=Depends(get_current_user)):
-    """Everyone may read this: the order screen uses it to pick 'send from shop number'."""
-    if not _configured():
-        return {"configured": False, "state": "idle", "me": None, "qr": None}
+def wa_status(
+    db: Session = Depends(get_db),
+    current_user: TenantContext = Depends(get_tenant_context),
+):
+    session_row = _get_or_create_session(db, current_user.tenant_id)
+    if not current_user.whatsapp_enabled or not _configured():
+        return {
+            "configured": False,
+            "whatsapp_enabled": bool(current_user.whatsapp_enabled),
+            "state": "idle",
+            "me": None,
+            "qr": None,
+            "last_connected_at": session_row.last_connected_at.isoformat() if session_row.last_connected_at else None,
+        }
     try:
-        data = _gateway("GET", "/status", timeout=8)
+        data = _gateway("GET", session_row.session_key, "/status", timeout=8)
     except HTTPException:
-        return {"configured": True, "state": "offline", "me": None, "qr": None}
-    is_admin = current_user.get("role") == "admin"
+        return {
+            "configured": True,
+            "whatsapp_enabled": True,
+            "state": "offline",
+            "me": None,
+            "qr": None,
+            "last_connected_at": session_row.last_connected_at.isoformat() if session_row.last_connected_at else None,
+        }
+    is_admin = current_user.role == "admin"
     return {
         "configured": True,
+        "whatsapp_enabled": True,
         "state": data.get("state"),
         "me": data.get("me"),
-        # The QR links the shop's WhatsApp: only the owner may see it.
         "qr": data.get("qr") if is_admin else None,
+        "error": data.get("error"),
+        "last_connected_at": session_row.last_connected_at.isoformat() if session_row.last_connected_at else None,
     }
 
 
+@router.get("/qr")
+def wa_qr(
+    db: Session = Depends(get_db),
+    current_user: TenantContext = Depends(admin_required),
+):
+    _require_whatsapp_enabled(current_user)
+    session_row = _get_or_create_session(db, current_user.tenant_id)
+    return _gateway("GET", session_row.session_key, "/qr", timeout=8)
+
+
 @router.post("/connect")
-def wa_connect(_admin=Depends(admin_required)):
-    return _gateway("POST", "/connect")
+def wa_connect(
+    db: Session = Depends(get_db),
+    current_user: TenantContext = Depends(admin_required),
+):
+    _require_whatsapp_enabled(current_user)
+    session_row = _get_or_create_session(db, current_user.tenant_id)
+    res = _gateway("POST", session_row.session_key, "/connect")
+    record_audit_log(
+        db,
+        action="whatsapp.connect",
+        resource_type="tenant_whatsapp_session",
+        resource_id=session_row.id,
+        tenant_id=current_user.tenant_id,
+        actor_user_id=current_user.user_id,
+    )
+    db.commit()
+    return res
 
 
 @router.post("/pair")
-def wa_pair(payload: PairRequest, _admin=Depends(admin_required)):
-    return _gateway("POST", "/pair", json={"phone": payload.phone}, timeout=30)
+def wa_pair(
+    payload: PairRequest,
+    db: Session = Depends(get_db),
+    current_user: TenantContext = Depends(admin_required),
+):
+    _require_whatsapp_enabled(current_user)
+    session_row = _get_or_create_session(db, current_user.tenant_id)
+    return _gateway("POST", session_row.session_key, "/pair", json={"phone": payload.phone}, timeout=30)
 
 
 @router.post("/logout")
-def wa_logout(_admin=Depends(admin_required)):
-    return _gateway("POST", "/logout")
+def wa_logout(
+    db: Session = Depends(get_db),
+    current_user: TenantContext = Depends(admin_required),
+):
+    _require_whatsapp_enabled(current_user)
+    session_row = _get_or_create_session(db, current_user.tenant_id)
+    res = _gateway("POST", session_row.session_key, "/logout")
+    session_row.status = "logged_out"
+    session_row.phone_number = None
+    session_row.last_disconnected_at = datetime.now(timezone.utc)
+    record_audit_log(
+        db,
+        action="whatsapp.logout",
+        resource_type="tenant_whatsapp_session",
+        resource_id=session_row.id,
+        tenant_id=current_user.tenant_id,
+        actor_user_id=current_user.user_id,
+    )
+    db.commit()
+    return res
+
+
+@router.post("/send", status_code=status.HTTP_201_CREATED)
+def wa_send(
+    payload: SendDocumentRequest,
+    db: Session = Depends(get_db),
+    current_user: TenantContext = Depends(get_tenant_context),
+):
+    _require_whatsapp_enabled(current_user)
+    session_row = _get_or_create_session(db, current_user.tenant_id)
+    return _gateway(
+        "POST",
+        session_row.session_key,
+        "/send",
+        json={
+            "phone": payload.phone,
+            "pdf_base64": payload.pdf_base64,
+            "file_name": payload.file_name,
+            "caption": payload.caption,
+        },
+        timeout=60,
+    )
 
 
 @router.post("/orders/{order_id}/send-bill", status_code=status.HTTP_201_CREATED)
@@ -99,14 +241,18 @@ def send_bill(
     order_id: uuid.UUID,
     payload: SendBillRequest,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user: TenantContext = Depends(get_tenant_context),
 ):
-    order = _get_order_or_404(db, order_id)
+    _require_whatsapp_enabled(current_user)
+    tenant_id = current_user.tenant_id
+    order = _get_order_or_404(db, order_id, tenant_id=tenant_id)
     if not order.customer_phone_number:
         raise HTTPException(status_code=422, detail="Customer has no phone number")
 
+    session_row = _get_or_create_session(db, tenant_id)
     sender = db.query(Users).filter(Users.id == current_user.get("sub")).first()
     log = WhatsAppMessages(
+        tenant_id=tenant_id,
         order_id=order.id,
         phone=order.customer_phone_number,
         kind="bill",
@@ -119,12 +265,18 @@ def send_bill(
 
     try:
         pdf_bytes, file_name = invoice_pdf_bytes(db, order)
-        result = _gateway("POST", "/send", json={
-            "phone": order.customer_phone_number,
-            "pdf_base64": base64.b64encode(pdf_bytes).decode("ascii"),
-            "file_name": file_name,
-            "caption": payload.caption,
-        }, timeout=60)
+        result = _gateway(
+            "POST",
+            session_row.session_key,
+            "/send",
+            json={
+                "phone": order.customer_phone_number,
+                "pdf_base64": base64.b64encode(pdf_bytes).decode("ascii"),
+                "file_name": file_name,
+                "caption": payload.caption,
+            },
+            timeout=60,
+        )
     except HTTPException as e:
         log.status = "failed"
         log.error = str(e.detail)[:500]
@@ -134,7 +286,6 @@ def send_bill(
     log.status = "sent"
     log.wa_message_id = result.get("message_id")
     db.commit()
-    logger.info(f"Bill for order {order.order_number} sent on WhatsApp by {log.sent_by_name}")
     return {
         "id": str(log.id),
         "status": log.status,
@@ -144,25 +295,14 @@ def send_bill(
     }
 
 
-CATALOGUE_CAPTION = (
-    "Namaste 🙏 Here is the Jalaram Khakhra catalogue: handmade, crispy khakhra "
-    "made from wheat flour, in 15+ flavours.\n\n"
-    "Reply here to ask today's rates or to order."
-)
-CATALOGUE_COOLDOWN = timedelta(minutes=10)
-
-
-class SendCatalogueRequest(BaseModel):
-    # One number per send, never a list: the shop number must never look like spam.
-    phone: str = Field(min_length=10, max_length=20)
-
-
 @router.post("/send-catalogue", status_code=status.HTTP_201_CREATED)
 def send_catalogue(
     payload: SendCatalogueRequest,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user: TenantContext = Depends(get_tenant_context),
 ):
+    _require_whatsapp_enabled(current_user)
+    tenant_id = current_user.tenant_id
     digits = phone_digits(payload.phone)
     if len(digits) == 10:
         digits = "91" + digits
@@ -172,6 +312,7 @@ def send_catalogue(
     recent = (
         db.query(WhatsAppMessages)
         .filter(
+            WhatsAppMessages.tenant_id == tenant_id,
             WhatsAppMessages.kind == "catalogue",
             WhatsAppMessages.status != "failed",
             func.regexp_replace(WhatsAppMessages.phone, r"\D", "", "g") == digits,
@@ -182,8 +323,18 @@ def send_catalogue(
     if recent:
         raise HTTPException(status_code=429, detail="Catalogue was just sent to this number. Try again in a few minutes.")
 
+    session_row = _get_or_create_session(db, tenant_id)
+    business = db.query(BusinessSettings).filter(BusinessSettings.tenant_id == tenant_id).first()
+    biz_name = business.business_name if business else current_user.tenant_name
+    caption = (
+        f"Namaste 🙏 Here is the {biz_name} product catalogue.\n\n"
+        "Reply here to ask today's rates or to order."
+    )
+    file_name = _catalogue_filename(biz_name)
+
     sender = db.query(Users).filter(Users.id == current_user.get("sub")).first()
     log = WhatsAppMessages(
+        tenant_id=tenant_id,
         order_id=None,
         phone=digits,
         kind="catalogue",
@@ -195,13 +346,19 @@ def send_catalogue(
     db.commit()
 
     try:
-        pdf_bytes = catalogue_pdf_bytes(db)
-        result = _gateway("POST", "/send", json={
-            "phone": digits,
-            "pdf_base64": base64.b64encode(pdf_bytes).decode("ascii"),
-            "file_name": CATALOGUE_FILE_NAME,
-            "caption": CATALOGUE_CAPTION,
-        }, timeout=60)
+        pdf_bytes = catalogue_pdf_bytes(db, tenant_id)
+        result = _gateway(
+            "POST",
+            session_row.session_key,
+            "/send",
+            json={
+                "phone": digits,
+                "pdf_base64": base64.b64encode(pdf_bytes).decode("ascii"),
+                "file_name": file_name,
+                "caption": caption,
+            },
+            timeout=60,
+        )
     except HTTPException as e:
         log.status = "failed"
         log.error = str(e.detail)[:500]
@@ -211,5 +368,4 @@ def send_catalogue(
     log.status = "sent"
     log.wa_message_id = result.get("message_id")
     db.commit()
-    logger.info(f"Catalogue sent on WhatsApp by {log.sent_by_name}")
     return {"id": str(log.id), "status": log.status, "phone": log.phone, "created_at": log.created_at.isoformat()}

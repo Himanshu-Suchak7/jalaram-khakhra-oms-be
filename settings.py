@@ -113,12 +113,14 @@ class Settings(BaseSettings):
     DB_POOL_TIMEOUT: int = 30
     DB_POOL_RECYCLE: int = 1800
     DB_POOL_PRE_PING: bool = True
+    DB_RUNTIME_ROLE: Optional[str] = "oms_runtime"
     CANONICAL_HOST: Optional[str] = None
     CANONICAL_PORT: Optional[int] = None
     CANONICAL_SCHEME: str = "http"
 
     # PDF rendering (Playwright -> frontend invoice HTML)
     FRONTEND_BASE_URL: str = "http://localhost:3000"
+    CORS_ORIGINS: str = ""
     OMS_PDF_TOKEN_SECRET: Optional[str] = None
     PDF_RENDER_TIMEOUT_MS: int = 30000
     PDF_TEMPLATE_VERSION: int = 2

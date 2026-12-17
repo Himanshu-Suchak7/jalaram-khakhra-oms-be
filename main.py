@@ -2,7 +2,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from starlette.middleware.cors import CORSMiddleware
 
-from routers import auth, users, customers, business, products, orders, inventory, dashboard, profit, sales, whatsapp, catalogue
+from routers import auth, users, customers, business, products, orders, inventory, dashboard, profit, sales, whatsapp, catalogue, admin_tenants
 from settings import settings, DEVELOPMENT
 from utils.ttl_cache import clear_all_caches
 
@@ -20,6 +20,7 @@ app.include_router(profit.router)
 app.include_router(sales.router)
 app.include_router(whatsapp.router)
 app.include_router(catalogue.router)
+app.include_router(admin_tenants.router)
 
 # Local file storage is served by the API only in development (production uses Supabase URLs).
 if settings.APP_ENV == DEVELOPMENT:
@@ -31,7 +32,7 @@ if settings.APP_ENV == DEVELOPMENT:
 @app.get("/")
 def greet():
     return {
-        "message": "Welcome to Jalaram Khakhra Order Management System!",
+        "message": "Welcome to Multi-Tenant Order Management System API",
     }
 
 
@@ -51,15 +52,29 @@ async def maintenance_freeze(request: Request, call_next):
     return await call_next(request)
 
 
+_extra_origins = [
+    o.strip().rstrip("/")
+    for o in (settings.CORS_ORIGINS or "").split(",")
+    if o.strip()
+]
+_frontend_origin = (settings.FRONTEND_BASE_URL or "").strip().rstrip("/")
+if _frontend_origin and _frontend_origin not in _extra_origins:
+    _extra_origins.append(_frontend_origin)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "http://localhost:3000",
         "http://127.0.0.1:3000",
+        "http://admin.localhost:3000",
         "https://jalaram-khakhra-oms-fe.vercel.app",
+        *_extra_origins,
     ],
-    # Phones on the home Wi-Fi testing the dev app (http://192.168.x.x:3000 / 10.x.x.x).
-    allow_origin_regex=r"http://(192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}):3000",
+    # Local Wi-Fi phones, *.localhost:3000, and *.vercel.app (including admin.*.vercel.app)
+    allow_origin_regex=(
+        r"^(http://(192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|([a-z0-9-]+\.)?localhost):3000"
+        r"|https://([a-z0-9-]+\.)+vercel\.app)$"
+    ),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

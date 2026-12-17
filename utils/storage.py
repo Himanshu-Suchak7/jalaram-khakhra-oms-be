@@ -3,14 +3,8 @@ File storage used by the routers. The provider is chosen from APP_ENV, never gue
 
 - development -> LocalStorage   (LOCAL_STORAGE_DIR, served at LOCAL_STORAGE_BASE_URL; no network)
 - production  -> SupabaseStorage (SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY)
-                  images (products/, profile-pictures/, qr-codes/) in SUPABASE_BUCKET (public),
-                  PDFs (invoices/, catalogue/) in SUPABASE_DOCUMENTS_BUCKET (private);
-                  documents bucket unset = everything in SUPABASE_BUCKET (Seoul layout)
 
-If production storage is not configured, operations fail (uploads answer 503). They never fall
-back to the local disk.
-
-Object names are unchanged: images "<folder>/<uuid4><ext>", PDFs "<folder>/<file name>".
+Tenant-scoped object paths follow "<tenant_uuid>/<category>/<filename>".
 """
 from __future__ import annotations
 
@@ -35,6 +29,8 @@ from utils.storage_backends import (
     StorageProvider,
     SupabaseStorage,
     sniff_content_type,
+    split_tenant_path,
+    validate_tenant_uuid,
 )
 
 logger = logging.getLogger(__name__)
@@ -53,16 +49,20 @@ def build_storage(app_env: str, cfg) -> StorageProvider:
     if app_env == PRODUCTION:
         documents_bucket = (cfg.SUPABASE_DOCUMENTS_BUCKET or "").strip() or cfg.SUPABASE_BUCKET
         if documents_bucket != cfg.SUPABASE_BUCKET:
-            # A private bucket can only be read and written with the server-side service role key.
             if not cfg.SUPABASE_SERVICE_ROLE_KEY:
                 raise StorageConfigError(
                     f"SUPABASE_DOCUMENTS_BUCKET='{documents_bucket}' is private and needs SUPABASE_SERVICE_ROLE_KEY"
                 )
             key = cfg.SUPABASE_SERVICE_ROLE_KEY
         else:
-            key = cfg.SUPABASE_SERVICE_ROLE_KEY or cfg.SUPABASE_KEY  # Seoul single-bucket compatibility
-        return SupabaseStorage(cfg.SUPABASE_URL, key, cfg.SUPABASE_BUCKET, cfg.MAX_UPLOAD_BYTES,
-                               documents_bucket=documents_bucket)
+            key = cfg.SUPABASE_SERVICE_ROLE_KEY or cfg.SUPABASE_KEY
+        return SupabaseStorage(
+            cfg.SUPABASE_URL,
+            key,
+            cfg.SUPABASE_BUCKET,
+            cfg.MAX_UPLOAD_BYTES,
+            documents_bucket=documents_bucket,
+        )
     raise StorageConfigError(f"No storage provider for APP_ENV={app_env!r}")
 
 
@@ -84,24 +84,38 @@ def _storage_or_503() -> StorageProvider:
         raise HTTPException(status_code=503, detail="File storage is not configured")
 
 
-# ---------------------------------------------------------------------------
-# Images (products, profile pictures, UPI QR codes)
-# ---------------------------------------------------------------------------
+def tenant_storage_path(tenant_id: str | uuid.UUID | None, folder: str, filename: str) -> str:
+    """Construct and validate a tenant-scoped (or legacy) storage path."""
+    if tenant_id is not None:
+        tid = validate_tenant_uuid(tenant_id)
+        path = f"{tid}/{folder}/{filename}"
+    else:
+        path = f"{folder}/{filename}"
+    split_tenant_path(path)
+    return path
 
-def upload_image(file: UploadFile, folder: str) -> str:
-    """Validate and store an uploaded image; returns its URL (saved in the database as before)."""
+
+def assert_tenant_path(path: str, tenant_id: str | uuid.UUID) -> str:
+    """Ensure a stored path belongs strictly to `tenant_id`."""
+    expected = validate_tenant_uuid(tenant_id)
+    path_tid, _cat, _name = split_tenant_path(path)
+    if path_tid != expected:
+        raise InvalidStoragePath("Storage path does not belong to the active tenant")
+    return path
+
+
+def upload_image(file: UploadFile, folder: str, *, tenant_id: str | uuid.UUID | None = None) -> str:
+    """Validate and store an uploaded image under the tenant's directory."""
     storage = _storage_or_503()
     try:
-        # Read at most one byte past the limit, so a huge upload can't fill memory.
         data = file.file.read(storage.max_image_bytes + 1)
         detected = sniff_content_type(data)
         if detected not in IMAGE_EXTENSIONS:
             raise InvalidFile("Invalid image. Allowed: png, jpg, jpeg, webp")
-        # Keep the uploaded extension when it matches the real type; otherwise use the real one.
         ext = os.path.splitext(file.filename or "")[1].lower()
         if ext not in IMAGE_EXTENSIONS[detected]:
             ext = IMAGE_EXTENSIONS[detected][0]
-        path = f"{folder}/{uuid.uuid4()}{ext}"
+        path = tenant_storage_path(tenant_id, folder, f"{uuid.uuid4()}{ext}")
         return storage.upload(path, data, file.content_type)
     except (InvalidFile, InvalidStoragePath) as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -112,28 +126,23 @@ def upload_image(file: UploadFile, folder: str) -> str:
         file.file.seek(0)
 
 
-# ---------------------------------------------------------------------------
-# Generated PDFs (bills in invoices/, catalogue in catalogue/): a cache keyed by file name.
-# The file name carries a fingerprint of the PDF's contents, so a stored file never goes stale;
-# the only thing that can be wrong with one is that it is broken (empty or cut short).
-# ---------------------------------------------------------------------------
-
 def is_valid_pdf(data: bytes | None) -> bool:
     """Non-empty, starts with the PDF signature and ends with an end-of-file marker."""
     return bool(data) and data.startswith(b"%PDF-") and b"%%EOF" in data[-2048:]
 
 
-def save_pdf(pdf_bytes: bytes, filename: str, folder: str) -> str:
-    """Store a generated PDF and return its storage path ("invoices/<file>").
-
-    - Refuses to store an invalid PDF (raises InvalidFile).
-    - A valid PDF already stored under the same name is kept (no needless overwrite).
-    - A broken stored PDF (empty, cut short) is replaced.
-    Raises on storage failure: callers log it and still return the PDF to the user."""
+def save_pdf(
+    pdf_bytes: bytes,
+    filename: str,
+    folder: str,
+    *,
+    tenant_id: str | uuid.UUID | None = None,
+) -> str:
+    """Store a generated PDF under the tenant's directory and return its storage path."""
     if not is_valid_pdf(pdf_bytes):
         raise InvalidFile("Generated PDF is not valid; not cached")
     storage = get_storage()
-    path = f"{folder}/{filename}"
+    path = tenant_storage_path(tenant_id, folder, filename)
     try:
         storage.upload(path, pdf_bytes, PDF)
     except ObjectExists:
@@ -145,19 +154,33 @@ def save_pdf(pdf_bytes: bytes, filename: str, folder: str) -> str:
     return path
 
 
-def read_cached_pdf(filename: str, folder: str) -> bytes | None:
+def read_cached_pdf(
+    filename: str,
+    folder: str,
+    *,
+    tenant_id: str | uuid.UUID | None = None,
+) -> bytes | None:
     """The stored PDF, or None (missing, invalid, storage not configured, or storage error)."""
     try:
-        data = get_storage().download(f"{folder}/{filename}")
+        path = tenant_storage_path(tenant_id, folder, filename)
+        data = get_storage().download(path)
     except StorageError as e:
         logger.warning("PDF cache read skipped (%s/%s): %s", folder, filename, e)
         return None
     if data is not None and not is_valid_pdf(data):
-        logger.warning("Ignoring invalid cached PDF %s/%s (%d bytes)", folder, filename, len(data))
+        logger.warning("Ignoring invalid cached PDF %s (%d bytes)", path, len(data))
         return None
     return data
 
 
-def delete_file(path: str) -> bool:
-    """Remove a stored object. Not used by any endpoint yet."""
+def create_signed_url(path: str, *, tenant_id: str | uuid.UUID, expires_in: int = 300) -> str:
+    """Generate a short-lived signed URL after asserting tenant ownership."""
+    assert_tenant_path(path, tenant_id)
+    return get_storage().create_signed_url(path, expires_in=expires_in)
+
+
+def delete_file(path: str, *, tenant_id: str | uuid.UUID | None = None) -> bool:
+    """Remove a stored object; when tenant_id is given, enforces tenant path ownership."""
+    if tenant_id is not None:
+        assert_tenant_path(path, tenant_id)
     return get_storage().delete(path)

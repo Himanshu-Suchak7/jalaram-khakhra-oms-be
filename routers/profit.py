@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import and_, case, func
@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from core.logger import get_logger
 from database.database import get_db
 from database.database_models import OrderItems, Orders, OrderStatus, PaymentStatus, Products
+from dependencies.auth import TenantContext
 from dependencies.roles import admin_required
 from schemas.pydantic_models import (
     ProfitOrdersResponse,
@@ -22,7 +23,7 @@ logger = get_logger(__name__)
 
 router = APIRouter(prefix="/profit", tags=["profit"])
 
-_summary_cache: TTLCache[dict] = TTLCache(ttl_seconds=10, maxsize=32)
+_summary_cache: TTLCache[dict] = TTLCache(ttl_seconds=10, maxsize=256)
 
 
 @router.get("/summary", response_model=ProfitSummaryResponse)
@@ -30,16 +31,11 @@ def get_profit_summary(
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
     db: Session = Depends(get_db),
-    current_user=Depends(admin_required),
+    current_user: TenantContext = Depends(admin_required),
 ):
-    """
-    Profit KPIs:
-    - accrued: FULFILLED orders (any payment status)
-    - realized: FULFILLED + PAID orders
-    Boundaries use IST business time; DB filtering uses UTC.
-    """
+    tenant_id = current_user.tenant_id
     has_range = from_date is not None or to_date is not None
-    cache_key = f"profit_summary_v2:{from_date}:{to_date}"
+    cache_key = ("profit_summary_v3", str(tenant_id), str(from_date), str(to_date))
 
     def _compute() -> dict:
         as_of_ist = now_ist()
@@ -52,6 +48,7 @@ def get_profit_summary(
                 OrderItems.order_id.label("order_id"),
                 func.sum(OrderItems.profit).label("profit"),
             )
+            .filter(OrderItems.tenant_id == tenant_id)
             .group_by(OrderItems.order_id)
             .subquery()
         )
@@ -175,7 +172,7 @@ def get_profit_summary(
         row = (
             db.query(*cols)
             .outerjoin(order_profit_subq, order_profit_subq.c.order_id == Orders.id)
-            .filter(Orders.order_status == OrderStatus.FULFILLED)
+            .filter(Orders.tenant_id == tenant_id, Orders.order_status == OrderStatus.FULFILLED)
             .one()
         )
 
@@ -213,12 +210,9 @@ def get_profit_by_product(
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
     db: Session = Depends(get_db),
-    current_user=Depends(admin_required),
+    current_user: TenantContext = Depends(admin_required),
 ):
-    """
-    Aggregates profit by product for FULFILLED orders.
-    Profit is computed from stored OrderItems snapshots and excluded if profit is NULL.
-    """
+    tenant_id = current_user.tenant_id
     start_utc, end_utc = ist_date_range_bounds(from_date, to_date)
 
     q = (
@@ -232,8 +226,13 @@ def get_profit_by_product(
         )
         .join(OrderItems, OrderItems.product_id == Products.id)
         .join(Orders, Orders.id == OrderItems.order_id)
-        .filter(Orders.order_status == OrderStatus.FULFILLED)
-        .filter(OrderItems.profit.isnot(None))
+        .filter(
+            Products.tenant_id == tenant_id,
+            OrderItems.tenant_id == tenant_id,
+            Orders.tenant_id == tenant_id,
+            Orders.order_status == OrderStatus.FULFILLED,
+            OrderItems.profit.isnot(None),
+        )
         .group_by(Products.id, Products.product_name, Products.unit)
     )
 
@@ -277,12 +276,9 @@ def get_profit_by_order(
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
     db: Session = Depends(get_db),
-    current_user=Depends(admin_required),
+    current_user: TenantContext = Depends(admin_required),
 ):
-    """
-    Profit per order for FULFILLED orders.
-    Excludes orders whose OrderItems profit is NULL (incomplete cost snapshot).
-    """
+    tenant_id = current_user.tenant_id
     start_utc, end_utc = ist_date_range_bounds(from_date, to_date)
 
     order_profit_subq = (
@@ -291,7 +287,7 @@ def get_profit_by_order(
             func.sum(OrderItems.line_total).label("revenue"),
             func.sum(OrderItems.profit).label("profit"),
         )
-        .filter(OrderItems.profit.isnot(None))
+        .filter(OrderItems.tenant_id == tenant_id, OrderItems.profit.isnot(None))
         .group_by(OrderItems.order_id)
         .subquery()
     )
@@ -306,7 +302,7 @@ def get_profit_by_order(
             order_profit_subq.c.profit.label("profit"),
         )
         .join(order_profit_subq, order_profit_subq.c.order_id == Orders.id)
-        .filter(Orders.order_status == OrderStatus.FULFILLED)
+        .filter(Orders.tenant_id == tenant_id, Orders.order_status == OrderStatus.FULFILLED)
     )
 
     if start_utc is not None:

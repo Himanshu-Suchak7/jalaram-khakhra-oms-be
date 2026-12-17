@@ -10,7 +10,7 @@ from .base import (
     InvalidStoragePath,
     ObjectExists,
     StorageProvider,
-    split_path,
+    split_tenant_path,
 )
 
 
@@ -23,11 +23,9 @@ class LocalStorage(StorageProvider):
         self.base_url = base_url.rstrip("/")
 
     def _file(self, path: str) -> Path:
-        category, name = split_path(path)
-        folder = (self.root / category).resolve()
+        tenant_uuid, category, name = split_tenant_path(path)
+        folder = (self.root / tenant_uuid / category).resolve() if tenant_uuid else (self.root / category).resolve()
         target = (folder / name).resolve()
-        # Belt and braces after split_path: the resolved file must sit directly in its folder
-        # (no symlink or junction leading elsewhere).
         if target.parent != folder or not folder.is_relative_to(self.root):
             raise InvalidStoragePath("Invalid storage path")
         return target
@@ -39,14 +37,13 @@ class LocalStorage(StorageProvider):
         tmp.write_bytes(data)
         try:
             if overwrite:
-                os.replace(tmp, target)  # atomic swap
+                os.replace(tmp, target)
             else:
                 try:
-                    os.link(tmp, target)  # atomic "create only if absent"
+                    os.link(tmp, target)
                 except FileExistsError:
                     raise ObjectExists(f"{path} already exists") from None
                 except OSError:
-                    # Filesystem without hard links: exclusive create instead.
                     try:
                         with open(target, "xb") as fh:
                             fh.write(data)
@@ -71,16 +68,29 @@ class LocalStorage(StorageProvider):
             return False
 
     def url(self, path: str) -> str:
-        category, name = split_path(path)
+        tenant_uuid, category, name = split_tenant_path(path)
+        if tenant_uuid:
+            return f"{self.base_url}/{tenant_uuid}/{category}/{name}"
         return f"{self.base_url}/{category}/{name}"
 
     def public_file(self, path: str) -> Path | None:
-        """The file to serve over HTTP, or None. Bills and the catalogue are never served."""
+        """The file to serve over HTTP, or None. Private categories are never served here."""
         try:
-            category, _name = split_path(path)
+            _tenant_uuid, category, _name = split_tenant_path(path)
             if category not in PUBLIC_CATEGORIES:
                 return None
             target = self._file(path)
         except InvalidStoragePath:
             return None
         return target if target.is_file() else None
+
+    def list_objects(self, prefix: str) -> list[str]:
+        clean = str(prefix or "").strip("/").replace("\\", "/")
+        base = (self.root / clean).resolve() if clean else self.root
+        if not base.is_relative_to(self.root) or not base.exists():
+            return []
+        out = []
+        for p in base.rglob("*"):
+            if p.is_file() and not p.name.startswith(".tmp-"):
+                out.append(p.relative_to(self.root).as_posix())
+        return sorted(out)

@@ -1,10 +1,7 @@
 """
-Development only: serves locally stored public images (products, profile pictures, UPI QR
-codes) at LOCAL_STORAGE_BASE_URL, like the public Supabase bucket does in production.
-
-Bills (invoices/) and the catalogue (catalogue/) are never served here: the app reads them
-through its logged-in endpoints (/orders/{id}/invoice.pdf, /catalogue/pdf). main.py only
-mounts this router in development.
+Development only: serves locally stored public images at LOCAL_STORAGE_BASE_URL,
+supporting both tenant-scoped (/uploads/{tenant_uuid}/{category}/{filename}) and
+legacy (/uploads/{category}/{filename}) paths. Private document categories are never served here.
 """
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
@@ -15,12 +12,11 @@ from utils.storage_backends import EXTENSION_TYPES, LocalStorage
 router = APIRouter(include_in_schema=False)
 
 
-@router.get("/uploads/{category}/{filename}")
-def serve_local_upload(category: str, filename: str):
+def _serve_public_file(storage_path: str):
     storage = get_storage()
     if not isinstance(storage, LocalStorage):
         raise HTTPException(status_code=404, detail="Not found")
-    target = storage.public_file(f"{category}/{filename}")
+    target = storage.public_file(storage_path)
     if target is None:
         raise HTTPException(status_code=404, detail="Not found")
     return FileResponse(
@@ -33,3 +29,13 @@ def serve_local_upload(category: str, filename: str):
             "Cache-Control": "public, max-age=3600",
         },
     )
+
+
+@router.get("/uploads/{tenant_id}/{category}/{filename}")
+def serve_local_tenant_upload(tenant_id: str, category: str, filename: str):
+    return _serve_public_file(f"{tenant_id}/{category}/{filename}")
+
+
+@router.get("/uploads/{category}/{filename}")
+def serve_local_upload(category: str, filename: str):
+    return _serve_public_file(f"{category}/{filename}")

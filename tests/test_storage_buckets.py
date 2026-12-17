@@ -343,25 +343,40 @@ class WhatsAppPayloadTests(unittest.TestCase):
         self.patch.stop()
 
     def test_bill_payload_from_private_bucket(self):
+        import uuid
         import routers.whatsapp as wa
+        from dependencies.auth import TenantContext
+        tid = uuid.uuid4()
+        ctx = TenantContext(
+            user_id=uuid.uuid4(),
+            tenant_id=tid,
+            role="admin",
+            is_super_admin=False,
+            tenant_name="Test Shop",
+            tenant_slug="test-shop",
+            whatsapp_enabled=True,
+            session_id=None,
+        )
         db = mock.MagicMock()
-        # The real DB fills created_at on commit; the mock does it on add.
         db.add.side_effect = lambda row: setattr(row, "created_at", __import__("datetime").datetime(2026, 12, 12))
-        order = SimpleNamespace(id="o1", customer_phone_number="9800000000", order_number="ORD-2612-0011")
-        db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(id="u1", name="Owner")
+        order = SimpleNamespace(id="o1", tenant_id=tid, customer_phone_number="9800000000", order_number="ORD-2612-0011")
+        db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
+            id="u1", name="Owner", session_key=f"tenant-{tid}"
+        )
         sent = {}
 
-        def gateway(method, path, json=None, timeout=20):
-            sent.update(method=method, path=path, json=json)
+        def gateway(method, session_key, action_path, json=None, timeout=20):
+            sent.update(method=method, session_key=session_key, path=action_path, json=json)
             return {"message_id": "m1"}
 
-        self.store.upload("invoices/INV-26-12-0011-0123456789.pdf", PDF, "application/pdf")
+        obj_path = f"{tid}/invoices/INV-26-12-0011-0123456789.pdf"
+        self.store.upload(obj_path, PDF, "application/pdf")
         with mock.patch.object(wa, "_get_order_or_404", return_value=order), \
              mock.patch.object(wa, "_gateway", side_effect=gateway), \
-             mock.patch.object(wa, "invoice_pdf_bytes", wraps=lambda d, o: (self.store.download("invoices/INV-26-12-0011-0123456789.pdf"), "INV-26-12-0011.pdf")):
+             mock.patch.object(wa, "invoice_pdf_bytes", wraps=lambda d, o: (self.store.download(obj_path), "INV-26-12-0011.pdf")):
             fn = getattr(wa.send_bill, "__wrapped__", wa.send_bill)
-            fn(order_id="o1", payload=SimpleNamespace(caption="Bill"), db=db, current_user={"sub": "u1"})
-        self.assertEqual((sent["method"], sent["path"]), ("POST", "/send"))
+            fn(order_id="o1", payload=SimpleNamespace(caption="Bill"), db=db, current_user=ctx)
+        self.assertEqual((sent["method"], sent["path"], sent["session_key"]), ("POST", "/send", f"tenant-{tid}"))
         self.assertEqual(set(sent["json"]), {"phone", "pdf_base64", "file_name", "caption"})
         self.assertEqual(base64.b64decode(sent["json"]["pdf_base64"]), PDF)
         self.assertEqual(sent["json"]["file_name"], "INV-26-12-0011.pdf")

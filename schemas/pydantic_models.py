@@ -8,17 +8,63 @@ from decimal import Decimal
 class LoginModel(BaseModel):
     phone_number: str
     password: str
+    tenant_id: Optional[uuid.UUID] = None
+
+
+class SwitchTenantModel(BaseModel):
+    tenant_id: uuid.UUID
+
+
+class TenantSummaryModel(BaseModel):
+    id: uuid.UUID
+    name: str
+    slug: str
+    logo_url: Optional[str] = None
+    role: str
+    whatsapp_enabled: bool = False
 
 
 class LoginResponse(BaseModel):
     access_token: str
     refresh_token: str
     token_type: str = "bearer"
+    active_tenant: Optional[TenantSummaryModel] = None
+    tenants: list[TenantSummaryModel] = []
+    is_super_admin: bool = False
+
+
+class TenantCreateModel(BaseModel):
+    name: str = Field(..., min_length=2, max_length=255)
+    slug: Optional[str] = Field(None, min_length=2, max_length=100)
+    whatsapp_enabled: bool = False
+    admin_name: Optional[str] = Field(None, min_length=2, max_length=100)
+    admin_phone_number: Optional[str] = Field(None, min_length=8, max_length=20)
+    admin_password: Optional[str] = Field(None, min_length=6)
+
+
+class TenantUpdateModel(BaseModel):
+    name: Optional[str] = Field(None, min_length=2, max_length=255)
+    slug: Optional[str] = Field(None, min_length=2, max_length=100)
+    is_active: Optional[bool] = None
+    whatsapp_enabled: Optional[bool] = None
+
+
+class TenantMemberCreateModel(BaseModel):
+    phone_number: str = Field(..., min_length=8, max_length=20)
+    name: Optional[str] = Field(None, min_length=2, max_length=100)
+    password: Optional[str] = Field(None, min_length=6)
+    role: Literal["admin", "user"] = "user"
+
+
+class TenantMemberUpdateModel(BaseModel):
+    role: Optional[Literal["admin", "user"]] = None
+    is_active: Optional[bool] = None
+    allow_last_admin: bool = False
 
 class CreateUserModel(BaseModel):
-    name: str = Field(..., min_length=2, max_length=100)
+    name: Optional[str] = Field(None, min_length=2, max_length=100)
     phone_number: str = Field(..., min_length=8, max_length=20)
-    password: str = Field(..., min_length=6)
+    password: Optional[str] = Field(None, min_length=6)
     role: Literal["admin", "user"] = "user"
 
 class UpdateUserRoleModel(BaseModel):

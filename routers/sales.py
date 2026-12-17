@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from core.logger import get_logger
 from database.database import get_db
 from database.database_models import OrderItems, Orders, OrderStatus, PaymentStatus, Products
-from dependencies.auth import get_current_user
+from dependencies.auth import TenantContext, get_tenant_context
 from schemas.pydantic_models import (
     SalesOrdersResponse,
     SalesProductsResponse,
@@ -22,7 +22,7 @@ logger = get_logger(__name__)
 
 router = APIRouter(prefix="/sales", tags=["sales"])
 
-_summary_cache: TTLCache[dict] = TTLCache(ttl_seconds=10, maxsize=32)
+_summary_cache: TTLCache[dict] = TTLCache(ttl_seconds=10, maxsize=256)
 
 
 def _period_block(total_sales, received, orders_count, paid_orders_count) -> dict:
@@ -42,14 +42,11 @@ def get_sales_summary(
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user: TenantContext = Depends(get_tenant_context),
 ):
-    """
-    Sales (revenue) KPIs for FULFILLED orders across today, month-to-date, all time,
-    and an optional custom IST date range.
-    """
+    tenant_id = current_user.tenant_id
     has_range = from_date is not None or to_date is not None
-    cache_key = f"sales_summary_v1:{from_date}:{to_date}"
+    cache_key = ("sales_summary_v2", str(tenant_id), str(from_date), str(to_date))
 
     def _compute() -> dict:
         as_of_ist = now_ist()
@@ -98,7 +95,11 @@ def get_sales_summary(
                 _count_case(and_(range_cond, Orders.payment_status == PaymentStatus.PAID)).label("range_paid_orders"),
             ])
 
-        row = db.query(*cols).filter(Orders.order_status == OrderStatus.FULFILLED).one()
+        row = (
+            db.query(*cols)
+            .filter(Orders.tenant_id == tenant_id, Orders.order_status == OrderStatus.FULFILLED)
+            .one()
+        )
 
         return {
             "currency": "INR",
@@ -108,7 +109,8 @@ def get_sales_summary(
             "all": _period_block(row.all_total, row.all_received, row.all_orders, row.all_paid_orders),
             "range": (
                 _period_block(row.range_total, row.range_received, row.range_orders, row.range_paid_orders)
-                if has_range else None
+                if has_range
+                else None
             ),
         }
 
@@ -120,9 +122,9 @@ def get_sales_by_product(
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user: TenantContext = Depends(get_tenant_context),
 ):
-    """Aggregates revenue and quantity sold by product for FULFILLED orders."""
+    tenant_id = current_user.tenant_id
     start_utc, end_utc = ist_date_range_bounds(from_date, to_date)
 
     q = (
@@ -135,7 +137,12 @@ def get_sales_by_product(
         )
         .join(OrderItems, OrderItems.product_id == Products.id)
         .join(Orders, Orders.id == OrderItems.order_id)
-        .filter(Orders.order_status == OrderStatus.FULFILLED)
+        .filter(
+            Products.tenant_id == tenant_id,
+            OrderItems.tenant_id == tenant_id,
+            Orders.tenant_id == tenant_id,
+            Orders.order_status == OrderStatus.FULFILLED,
+        )
         .group_by(Products.id, Products.product_name, Products.unit)
     )
 
@@ -171,9 +178,9 @@ def get_sales_by_order(
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user: TenantContext = Depends(get_tenant_context),
 ):
-    """Lists FULFILLED orders with billed total, received amount, and balance due."""
+    tenant_id = current_user.tenant_id
     start_utc, end_utc = ist_date_range_bounds(from_date, to_date)
 
     q = (
@@ -186,7 +193,7 @@ def get_sales_by_order(
             Orders.total.label("total"),
             Orders.amount_paid.label("amount_paid"),
         )
-        .filter(Orders.order_status == OrderStatus.FULFILLED)
+        .filter(Orders.tenant_id == tenant_id, Orders.order_status == OrderStatus.FULFILLED)
     )
 
     if start_utc is not None:

@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from fastapi import APIRouter, Query, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
 from sqlalchemy import func, or_
 from sqlalchemy.exc import ProgrammingError
@@ -13,32 +13,43 @@ from sqlalchemy.orm import Session
 from core.logger import get_logger
 from database.database import get_db
 from database.database_models import (
-    Orders, Customers, OrderItems, OrderPayments, OrderDeliveries, OrderDeliveryItems,
-    BusinessSettings, Products, Users, InventoryTransactions, InventoryActions,
-    OrderStatus, PaymentStatus, WhatsAppMessages,
+    BusinessSettings,
+    Customers,
+    InventoryActions,
+    InventoryTransactions,
+    OrderDeliveries,
+    OrderDeliveryItems,
+    OrderItems,
+    OrderPayments,
+    Orders,
+    OrderStatus,
+    PaymentStatus,
+    Products,
+    Users,
+    WhatsAppMessages,
 )
-from dependencies.auth import get_current_user
+from dependencies.auth import TenantContext, get_tenant_context
 from dependencies.roles import admin_required
 from schemas.pydantic_models import (
-    OrdersListResponse, InvoiceResponse, CreateOrderRequest, RecordPaymentRequest, RecordDeliveryRequest,
+    CreateOrderRequest,
+    InvoiceResponse,
+    OrdersListResponse,
+    RecordDeliveryRequest,
+    RecordPaymentRequest,
 )
-from utils.generate_order_number import generate_order_number
 from utils.generate_invoice_number import generate_invoice_number
+from utils.generate_order_number import generate_order_number
+from utils.money import money
 from utils.pdf_generator import generate_invoice_pdf_content
 from utils.storage import is_valid_pdf, read_cached_pdf, save_pdf
-from utils.money import money
 from utils.timezone import IST
 
 logger = get_logger(__name__)
 
-router = APIRouter(prefix='/orders', tags=["orders"])
+router = APIRouter(prefix="/orders", tags=["orders"])
 
 ZERO = Decimal("0.00")
 
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 def _dec(value) -> Decimal:
     return Decimal(str(value or 0))
@@ -54,10 +65,9 @@ def _payment_status_for(total, paid) -> PaymentStatus:
 
 
 def _sync_payment_totals(db: Session, order: Orders) -> None:
-    """Recompute orders.amount_paid + payment_status from the payments ledger."""
     paid = (
         db.query(func.coalesce(func.sum(OrderPayments.amount), 0))
-        .filter(OrderPayments.order_id == order.id)
+        .filter(OrderPayments.order_id == order.id, OrderPayments.tenant_id == order.tenant_id)
         .scalar()
     )
     order.amount_paid = money(_dec(paid))
@@ -70,18 +80,38 @@ def _balance(order) -> Decimal:
     return max(ZERO, money(_dec(order.total) - _dec(order.amount_paid)))
 
 
-def _get_order_or_404(db: Session, order_id) -> Orders:
-    order = db.query(Orders).filter(Orders.id == order_id).first()
+def _get_order_or_404(db: Session, order_id, tenant_id=None) -> Orders:
+    q = db.query(Orders).filter(Orders.id == order_id)
+    if tenant_id is not None:
+        q = q.filter(Orders.tenant_id == tenant_id)
+    order = q.first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     return order
 
 
-def _load_products_for_items(db: Session, items: list) -> dict[str, Products]:
+def _validate_customer_for_tenant(db: Session, tenant_id, customer_id) -> Customers:
+    customer = (
+        db.query(Customers)
+        .filter(Customers.id == customer_id, Customers.tenant_id == tenant_id)
+        .first()
+    )
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found in this workspace")
+    if not customer.is_active:
+        raise HTTPException(status_code=400, detail="Customer is inactive")
+    return customer
+
+
+def _load_products_for_items(db: Session, tenant_id, items: list) -> dict[str, Products]:
     product_ids = list({i.product_id for i in items})
     if not product_ids:
         return {}
-    products = db.query(Products).filter(Products.id.in_(product_ids)).all()
+    products = (
+        db.query(Products)
+        .filter(Products.tenant_id == tenant_id, Products.id.in_(product_ids))
+        .all()
+    )
     return {str(p.id): p for p in products}
 
 
@@ -105,15 +135,15 @@ def _validate_cost_prices(items: list, products_by_id: dict[str, Products]) -> N
         )
 
 
-def _rates(db: Session) -> tuple[Decimal, Decimal]:
-    business = db.query(BusinessSettings).first()
+def _rates(db: Session, tenant_id) -> tuple[Decimal, Decimal]:
+    business = db.query(BusinessSettings).filter(BusinessSettings.tenant_id == tenant_id).first()
     tax_rate = (_dec(business.tax_rate) / Decimal("100")) if business else ZERO
     shipping_rate = (_dec(business.shipping_rate) / Decimal("100")) if business else ZERO
     return tax_rate, shipping_rate
 
 
-def _build_items(db: Session, items: list) -> tuple[list[dict], Decimal]:
-    products_by_id = _load_products_for_items(db, items)
+def _build_items(db: Session, tenant_id, items: list) -> tuple[list[dict], Decimal]:
+    products_by_id = _load_products_for_items(db, tenant_id, items)
     _validate_cost_prices(items, products_by_id)
 
     subtotal = ZERO
@@ -125,6 +155,7 @@ def _build_items(db: Session, items: list) -> tuple[list[dict], Decimal]:
         profit = money((item.price_per_kg - cost_price) * item.quantity_kg)
         subtotal = money(subtotal + line_total)
         rows.append({
+            "tenant_id": tenant_id,
             "product_id": item.product_id,
             "quantity_kg": item.quantity_kg,
             "price_per_kg": item.price_per_kg,
@@ -136,10 +167,10 @@ def _build_items(db: Session, items: list) -> tuple[list[dict], Decimal]:
     return rows, subtotal
 
 
-def _payments_payload(db: Session, order_id) -> list[dict]:
+def _payments_payload(db: Session, tenant_id, order_id) -> list[dict]:
     rows = (
         db.query(OrderPayments)
-        .filter(OrderPayments.order_id == order_id)
+        .filter(OrderPayments.tenant_id == tenant_id, OrderPayments.order_id == order_id)
         .order_by(OrderPayments.created_at.asc())
         .all()
     )
@@ -154,13 +185,12 @@ def _payments_payload(db: Session, order_id) -> list[dict]:
     ]
 
 
-def _whatsapp_payload(db: Session, order_id) -> list[dict]:
-    # Savepoint: if the whatsapp_messages migration hasn't run yet, the order screen still works.
+def _whatsapp_payload(db: Session, tenant_id, order_id) -> list[dict]:
     try:
         with db.begin_nested():
             rows = (
                 db.query(WhatsAppMessages)
-                .filter(WhatsAppMessages.order_id == order_id)
+                .filter(WhatsAppMessages.tenant_id == tenant_id, WhatsAppMessages.order_id == order_id)
                 .order_by(WhatsAppMessages.created_at.desc())
                 .limit(10)
                 .all()
@@ -192,13 +222,13 @@ def _money_summary(order: Orders) -> dict:
     }
 
 
-def _deliveries_payload(db: Session, order_id) -> list[dict]:
+def _deliveries_payload(db: Session, tenant_id, order_id) -> list[dict]:
     try:
         with db.begin_nested():
             deliveries = (
                 db.query(OrderDeliveries, Users.name.label("user_name"))
                 .outerjoin(Users, Users.id == OrderDeliveries.delivered_by)
-                .filter(OrderDeliveries.order_id == order_id)
+                .filter(OrderDeliveries.tenant_id == tenant_id, OrderDeliveries.order_id == order_id)
                 .order_by(OrderDeliveries.created_at.asc())
                 .all()
             )
@@ -209,7 +239,10 @@ def _deliveries_payload(db: Session, order_id) -> list[dict]:
                 db.query(OrderDeliveryItems, Products.product_name, OrderItems.unit)
                 .join(Products, Products.id == OrderDeliveryItems.product_id)
                 .join(OrderItems, OrderItems.id == OrderDeliveryItems.order_item_id)
-                .filter(OrderDeliveryItems.delivery_id.in_(delivery_ids))
+                .filter(
+                    OrderDeliveryItems.tenant_id == tenant_id,
+                    OrderDeliveryItems.delivery_id.in_(delivery_ids),
+                )
                 .all()
             )
     except ProgrammingError:
@@ -240,8 +273,11 @@ def _deliveries_payload(db: Session, order_id) -> list[dict]:
 
 
 def _sync_delivery_state(db: Session, order: Orders) -> None:
-    """Recompute each OrderItems.delivered_kg from the delivery ledger and update order_status."""
-    items = db.query(OrderItems).filter(OrderItems.order_id == order.id).all()
+    items = (
+        db.query(OrderItems)
+        .filter(OrderItems.tenant_id == order.tenant_id, OrderItems.order_id == order.id)
+        .all()
+    )
     if not items:
         return
 
@@ -251,7 +287,7 @@ def _sync_delivery_state(db: Session, order: Orders) -> None:
             func.coalesce(func.sum(OrderDeliveryItems.quantity_kg), 0),
         )
         .join(OrderDeliveries, OrderDeliveries.id == OrderDeliveryItems.delivery_id)
-        .filter(OrderDeliveries.order_id == order.id)
+        .filter(OrderDeliveries.tenant_id == order.tenant_id, OrderDeliveries.order_id == order.id)
         .group_by(OrderDeliveryItems.order_item_id)
         .all()
     )
@@ -286,7 +322,8 @@ def _record_delivery_rows(
     delivered_by: uuid.UUID | None,
     is_partial: bool,
 ) -> None:
-    delivery = OrderDeliveries(order_id=order.id, note=note, delivered_by=delivered_by)
+    tenant_id = order.tenant_id
+    delivery = OrderDeliveries(tenant_id=tenant_id, order_id=order.id, note=note, delivered_by=delivered_by)
     db.add(delivery)
     db.flush()
 
@@ -295,12 +332,14 @@ def _record_delivery_rows(
         if qty <= 0:
             continue
         db.add(OrderDeliveryItems(
+            tenant_id=tenant_id,
             delivery_id=delivery.id,
             order_item_id=order_item.id,
             product_id=order_item.product_id,
             quantity_kg=qty,
         ))
         db.add(InventoryTransactions(
+            tenant_id=tenant_id,
             product_id=order_item.product_id,
             action=InventoryActions.DEDUCT,
             quantity_kg=qty,
@@ -311,11 +350,7 @@ def _record_delivery_rows(
     _sync_delivery_state(db, order)
 
 
-# ---------------------------------------------------------------------------
-# Read
-# ---------------------------------------------------------------------------
-
-@router.get('/', response_model=OrdersListResponse)
+@router.get("/", response_model=OrdersListResponse)
 def get_orders(
     search: str = Query(None),
     status: str = Query(None),
@@ -325,105 +360,105 @@ def get_orders(
     limit: int = Query(200, ge=1, le=500),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user: TenantContext = Depends(get_tenant_context),
 ):
-    logger.info("Fetching orders list")
-
-    try:
-        items_count = (
-            db.query(
-                OrderItems.order_id,
-                func.count(OrderItems.id).label("n"),
-                func.coalesce(func.sum(OrderItems.quantity_kg), 0).label("total_kg"),
-                func.coalesce(func.sum(OrderItems.delivered_kg), 0).label("delivered_kg"),
-            )
-            .group_by(OrderItems.order_id)
-            .subquery()
+    tenant_id = current_user.tenant_id
+    items_count = (
+        db.query(
+            OrderItems.order_id,
+            func.count(OrderItems.id).label("n"),
+            func.coalesce(func.sum(OrderItems.quantity_kg), 0).label("total_kg"),
+            func.coalesce(func.sum(OrderItems.delivered_kg), 0).label("delivered_kg"),
         )
-        query = (
-            db.query(
-                Orders.id,
-                Orders.order_number,
-                Orders.customer_id,
-                Orders.customer_name,
-                Orders.customer_phone_number,
-                Orders.order_status,
-                Orders.payment_status,
-                Orders.created_at,
-                Orders.total,
-                Orders.amount_paid,
-                func.coalesce(items_count.c.n, 0).label("items_count"),
-                func.coalesce(items_count.c.total_kg, 0).label("total_kg"),
-                func.coalesce(items_count.c.delivered_kg, 0).label("delivered_kg"),
+        .filter(OrderItems.tenant_id == tenant_id)
+        .group_by(OrderItems.order_id)
+        .subquery()
+    )
+    query = (
+        db.query(
+            Orders.id,
+            Orders.order_number,
+            Orders.customer_id,
+            Orders.customer_name,
+            Orders.customer_phone_number,
+            Orders.order_status,
+            Orders.payment_status,
+            Orders.created_at,
+            Orders.total,
+            Orders.amount_paid,
+            func.coalesce(items_count.c.n, 0).label("items_count"),
+            func.coalesce(items_count.c.total_kg, 0).label("total_kg"),
+            func.coalesce(items_count.c.delivered_kg, 0).label("delivered_kg"),
+        )
+        .outerjoin(items_count, items_count.c.order_id == Orders.id)
+        .filter(Orders.tenant_id == tenant_id)
+    )
+
+    if search:
+        query = query.filter(
+            or_(
+                Orders.order_number.ilike(f"%{search}%"),
+                Orders.customer_name.ilike(f"%{search}%"),
+                Orders.customer_phone_number.ilike(f"%{search}%"),
             )
-            .outerjoin(items_count, items_count.c.order_id == Orders.id)
+        )
+    if status:
+        query = query.filter(Orders.order_status == status.upper())
+    if payment_status:
+        query = query.filter(Orders.payment_status == payment_status.upper())
+    if customer_id:
+        query = query.filter(Orders.customer_id == customer_id)
+    if due:
+        query = query.filter(
+            Orders.order_status != OrderStatus.CANCELLED,
+            Orders.payment_status != PaymentStatus.PAID,
         )
 
-        if search:
-            query = query.filter(
-                or_(
-                    Orders.order_number.ilike(f"%{search}%"),
-                    Orders.customer_name.ilike(f"%{search}%"),
-                    Orders.customer_phone_number.ilike(f"%{search}%"),
-                )
-            )
-        if status:
-            query = query.filter(Orders.order_status == status.upper())
-        if payment_status:
-            query = query.filter(Orders.payment_status == payment_status.upper())
-        if customer_id:
-            query = query.filter(Orders.customer_id == customer_id)
-        if due:
-            query = query.filter(
-                Orders.order_status != OrderStatus.CANCELLED,
-                Orders.payment_status != PaymentStatus.PAID,
-            )
+    results = query.order_by(Orders.created_at.desc()).limit(limit).offset(offset).all()
 
-        results = query.order_by(Orders.created_at.desc()).limit(limit).offset(offset).all()
+    data = []
+    for r in results:
+        total = _dec(r.total)
+        paid = _dec(r.amount_paid)
+        balance = ZERO if r.order_status == OrderStatus.CANCELLED else max(ZERO, total - paid)
+        data.append({
+            "id": str(r.id),
+            "order_number": r.order_number,
+            "customer_id": str(r.customer_id),
+            "customer_name": r.customer_name,
+            "customer_phone_number": r.customer_phone_number,
+            "total_amount": round(float(total), 2),
+            "amount_paid": round(float(paid), 2),
+            "balance_due": round(float(balance), 2),
+            "items_count": int(r.items_count or 0),
+            "total_kg": round(float(r.total_kg or 0), 2),
+            "delivered_kg": round(float(r.delivered_kg or 0), 2),
+            "order_status": r.order_status.name,
+            "payment_status": r.payment_status.name,
+            "created_at": r.created_at.isoformat(),
+        })
 
-        data = []
-        for r in results:
-            total = _dec(r.total)
-            paid = _dec(r.amount_paid)
-            balance = ZERO if r.order_status == OrderStatus.CANCELLED else max(ZERO, total - paid)
-            data.append({
-                "id": str(r.id),
-                "order_number": r.order_number,
-                "customer_id": str(r.customer_id),
-                "customer_name": r.customer_name,
-                "customer_phone_number": r.customer_phone_number,
-                "total_amount": round(float(total), 2),
-                "amount_paid": round(float(paid), 2),
-                "balance_due": round(float(balance), 2),
-                "items_count": int(r.items_count or 0),
-                "total_kg": round(float(r.total_kg or 0), 2),
-                "delivered_kg": round(float(r.delivered_kg or 0), 2),
-                "order_status": r.order_status.name,
-                "payment_status": r.payment_status.name,
-                "created_at": r.created_at.isoformat(),
-            })
-
-        logger.info(f"Orders fetched successfully | count={len(data)}")
-        return {"message": "Orders fetched successfully", "count": len(data), "data": data}
-
-    except Exception:
-        logger.error("Error fetching orders", exc_info=True)
-        raise
+    return {"message": "Orders fetched successfully", "count": len(data), "data": data}
 
 
 def _bill_static(db: Session, order: Orders) -> dict:
-    """Everything printed on a bill that must not change once it is issued."""
-    business = db.query(BusinessSettings).first()
+    business = db.query(BusinessSettings).filter(BusinessSettings.tenant_id == order.tenant_id).first()
     if not business:
         raise HTTPException(status_code=404, detail="Business settings not found")
 
-    items = db.query(OrderItems, Products.product_name).join(
-        Products, Products.id == OrderItems.product_id
-    ).filter(OrderItems.order_id == order.id).all()
-    customer = db.query(Customers).filter(Customers.id == order.customer_id).first()
+    items = (
+        db.query(OrderItems, Products.product_name)
+        .join(Products, Products.id == OrderItems.product_id)
+        .filter(OrderItems.tenant_id == order.tenant_id, OrderItems.order_id == order.id)
+        .all()
+    )
+    customer = (
+        db.query(Customers)
+        .filter(Customers.tenant_id == order.tenant_id, Customers.id == order.customer_id)
+        .first()
+    )
 
     subtotal = _dec(order.subtotal)
-    # The order's saved total is the truth (it was worked out with the rates of that day).
     grand_total = money(_dec(order.total))
     tax = min(money(subtotal * _dec(business.tax_rate) / Decimal("100")), max(ZERO, grand_total - subtotal))
     shipping = max(ZERO, money(grand_total - subtotal - tax))
@@ -436,6 +471,7 @@ def _bill_static(db: Session, order: Orders) -> dict:
             "gstin": business.gst_number,
             "upi_id": business.upi_id,
             "upi_qr_image": business.upi_qr_image,
+            "logo_url": business.logo_url,
             "tax_rate": float(business.tax_rate),
             "shipping_rate": float(business.shipping_rate),
         },
@@ -467,9 +503,8 @@ def _bill_static(db: Session, order: Orders) -> dict:
 
 
 def _issue_invoice(db: Session, order: Orders) -> None:
-    """Give a delivered order its bill number and freeze the bill (once)."""
     if not order.invoice_number:
-        order.invoice_number = generate_invoice_number(db)
+        order.invoice_number = generate_invoice_number(db, order.tenant_id)
     if not order.invoiced_at:
         order.invoiced_at = datetime.now(timezone.utc)
     if not order.invoice_snapshot:
@@ -477,14 +512,8 @@ def _issue_invoice(db: Session, order: Orders) -> None:
 
 
 def _invoice_data(db: Session, order: Orders) -> dict:
-    """
-    Delivered order -> the frozen bill (number, date, items, business, rates from the day
-    it was issued); only "Paid / Balance due" and notes are live.
-    Pending / cancelled order -> an "Order summary" with live details and no bill number.
-    """
     issued = order.order_status == OrderStatus.FULFILLED
     if issued and not (order.invoice_snapshot and order.invoice_number and order.invoiced_at):
-        # Orders delivered before bills were frozen: freeze them the first time they're opened.
         _issue_invoice(db, order)
         db.commit()
 
@@ -511,23 +540,38 @@ def _invoice_data(db: Session, order: Orders) -> dict:
     }
 
 
-@router.get('/{order_id}/invoice', response_model=InvoiceResponse)
-def get_invoice(order_id: uuid.UUID, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    logger.info(f"Generating invoice data for order {order_id}")
-    return _invoice_data(db, _get_order_or_404(db, order_id))
+@router.get("/{order_id}/invoice", response_model=InvoiceResponse)
+def get_invoice(
+    order_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: TenantContext = Depends(get_tenant_context),
+):
+    order = _get_order_or_404(db, order_id, tenant_id=current_user.tenant_id)
+    return _invoice_data(db, order)
 
 
-@router.get('/{order_id}')
-def get_order(order_id: uuid.UUID, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    logger.info(f"Fetching order details for {order_id}")
-    order = _get_order_or_404(db, order_id)
+@router.get("/{order_id}")
+def get_order(
+    order_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: TenantContext = Depends(get_tenant_context),
+):
+    tenant_id = current_user.tenant_id
+    order = _get_order_or_404(db, order_id, tenant_id=tenant_id)
 
-    items = db.query(OrderItems, Products.product_name, Products.product_image).join(
-        Products, Products.id == OrderItems.product_id
-    ).filter(OrderItems.order_id == order_id).all()
+    items = (
+        db.query(OrderItems, Products.product_name, Products.product_image)
+        .join(Products, Products.id == OrderItems.product_id)
+        .filter(OrderItems.tenant_id == tenant_id, OrderItems.order_id == order_id)
+        .all()
+    )
 
-    is_admin = current_user.get("role") == "admin"
-    customer = db.query(Customers).filter(Customers.id == order.customer_id).first()
+    is_admin = current_user.role == "admin"
+    customer = (
+        db.query(Customers)
+        .filter(Customers.tenant_id == tenant_id, Customers.id == order.customer_id)
+        .first()
+    )
 
     return {
         "order": order,
@@ -539,9 +583,9 @@ def get_order(order_id: uuid.UUID, db: Session = Depends(get_db), current_user=D
             "city": customer.customer_city if customer else None,
         },
         "money": _money_summary(order),
-        "payments": _payments_payload(db, order.id),
-        "deliveries": _deliveries_payload(db, order.id),
-        "whatsapp": _whatsapp_payload(db, order.id),
+        "payments": _payments_payload(db, tenant_id, order.id),
+        "deliveries": _deliveries_payload(db, tenant_id, order.id),
+        "whatsapp": _whatsapp_payload(db, tenant_id, order.id),
         "items": [
             {
                 "id": str(item.OrderItems.id),
@@ -553,10 +597,12 @@ def get_order(order_id: uuid.UUID, db: Session = Depends(get_db), current_user=D
                 "remaining_kg": float(max(ZERO, _dec(item.OrderItems.quantity_kg) - _dec(item.OrderItems.delivered_kg))),
                 "price_per_kg": float(item.OrderItems.price_per_kg),
                 "cost_price_per_kg": float(item.OrderItems.cost_price_per_kg)
-                if (is_admin and item.OrderItems.cost_price_per_kg is not None) else None,
+                if (is_admin and item.OrderItems.cost_price_per_kg is not None)
+                else None,
                 "line_total": float(item.OrderItems.line_total),
                 "profit": float(item.OrderItems.profit)
-                if (is_admin and item.OrderItems.profit is not None) else None,
+                if (is_admin and item.OrderItems.profit is not None)
+                else None,
                 "unit": item.OrderItems.unit,
             }
             for item in items
@@ -564,27 +610,28 @@ def get_order(order_id: uuid.UUID, db: Session = Depends(get_db), current_user=D
     }
 
 
-# ---------------------------------------------------------------------------
-# Create / update / delete
-# ---------------------------------------------------------------------------
-
-@router.post('/', status_code=status.HTTP_201_CREATED)
-def create_order(payload: CreateOrderRequest, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    logger.info(f"Creating new order for customer {payload.customer_name}")
-
+@router.post("/", status_code=status.HTTP_201_CREATED)
+def create_order(
+    payload: CreateOrderRequest,
+    db: Session = Depends(get_db),
+    current_user: TenantContext = Depends(get_tenant_context),
+):
+    tenant_id = current_user.tenant_id
     if not payload.items:
         raise HTTPException(status_code=400, detail="Add at least one product")
 
     try:
-        order_num = generate_order_number(db)
-        order_items_data, subtotal = _build_items(db, payload.items)
+        _validate_customer_for_tenant(db, tenant_id, payload.customer_id)
+        order_num = generate_order_number(db, tenant_id)
+        order_items_data, subtotal = _build_items(db, tenant_id, payload.items)
 
-        tax_rate, shipping_rate = _rates(db)
+        tax_rate, shipping_rate = _rates(db, tenant_id)
         tax = money(subtotal * tax_rate)
         shipping = money(subtotal * shipping_rate)
         total = money(subtotal + tax + shipping)
 
         new_order = Orders(
+            tenant_id=tenant_id,
             order_number=order_num,
             customer_id=payload.customer_id,
             customer_name=payload.customer_name,
@@ -605,7 +652,6 @@ def create_order(payload: CreateOrderRequest, db: Session = Depends(get_db), cur
         db.commit()
         db.refresh(new_order)
 
-        logger.info(f"Order created successfully | order_number={order_num}")
         return {"message": "Order created successfully", "order_id": str(new_order.id), "order_number": order_num}
 
     except Exception:
@@ -614,10 +660,15 @@ def create_order(payload: CreateOrderRequest, db: Session = Depends(get_db), cur
         raise
 
 
-@router.patch('/{order_id}', response_model=dict)
-def update_order(order_id: uuid.UUID, payload: CreateOrderRequest, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    logger.info(f"Updating order {order_id}")
-    order = _get_order_or_404(db, order_id)
+@router.patch("/{order_id}", response_model=dict)
+def update_order(
+    order_id: uuid.UUID,
+    payload: CreateOrderRequest,
+    db: Session = Depends(get_db),
+    current_user: TenantContext = Depends(get_tenant_context),
+):
+    tenant_id = current_user.tenant_id
+    order = _get_order_or_404(db, order_id, tenant_id=tenant_id)
 
     try:
         def _items_match(existing_items: list[OrderItems], incoming_items: list) -> bool:
@@ -629,21 +680,22 @@ def update_order(order_id: uuid.UUID, payload: CreateOrderRequest, db: Session =
             return norm(existing_items) == norm(incoming_items)
 
         has_payments = _dec(order.amount_paid) > 0
-
-        # full: everything editable. limited: items/customer locked (money already taken).
-        # notes_only: delivered (bill issued). none: cancelled.
         edit_mode = "full"
         if order.order_status == OrderStatus.CANCELLED:
             edit_mode = "none"
         elif order.order_status == OrderStatus.FULFILLED:
-            edit_mode = "notes_only"   # the bill is issued and frozen
+            edit_mode = "notes_only"
         elif has_payments or order.order_status == OrderStatus.PARTIAL:
             edit_mode = "limited"
 
         if edit_mode == "none":
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Cancelled orders cannot be edited")
 
-        existing_items = db.query(OrderItems).filter(OrderItems.order_id == order.id).all()
+        existing_items = (
+            db.query(OrderItems)
+            .filter(OrderItems.tenant_id == tenant_id, OrderItems.order_id == order.id)
+            .all()
+        )
 
         if edit_mode in ("limited", "notes_only"):
             if str(payload.customer_id) != str(order.customer_id):
@@ -662,23 +714,23 @@ def update_order(order_id: uuid.UUID, payload: CreateOrderRequest, db: Session =
             order.notes = payload.notes
 
             db.commit()
-            logger.info(f"Order {order.order_number} updated successfully | mode={edit_mode}")
             return {"message": "Order updated successfully"}
 
         if not payload.items:
             raise HTTPException(status_code=400, detail="Add at least one product")
 
+        _validate_customer_for_tenant(db, tenant_id, payload.customer_id)
         order.customer_id = payload.customer_id
         order.customer_name = payload.customer_name
         order.customer_phone_number = payload.customer_phone_number
         order.notes = payload.notes
 
-        order_items_data, subtotal = _build_items(db, payload.items)
-        db.query(OrderItems).filter(OrderItems.order_id == order.id).delete()
+        order_items_data, subtotal = _build_items(db, tenant_id, payload.items)
+        db.query(OrderItems).filter(OrderItems.tenant_id == tenant_id, OrderItems.order_id == order.id).delete()
         for item_data in order_items_data:
             db.add(OrderItems(order_id=order.id, **item_data))
 
-        tax_rate, shipping_rate = _rates(db)
+        tax_rate, shipping_rate = _rates(db, tenant_id)
         tax = money(subtotal * tax_rate)
         shipping = money(subtotal * shipping_rate)
         order.subtotal = subtotal
@@ -686,7 +738,6 @@ def update_order(order_id: uuid.UUID, payload: CreateOrderRequest, db: Session =
         order.payment_status = _payment_status_for(order.total, order.amount_paid)
 
         db.commit()
-        logger.info(f"Order {order.order_number} updated successfully")
         return {"message": "Order updated successfully"}
 
     except Exception:
@@ -695,15 +746,19 @@ def update_order(order_id: uuid.UUID, payload: CreateOrderRequest, db: Session =
         raise
 
 
-@router.delete('/{order_id}', status_code=status.HTTP_204_NO_CONTENT)
-def delete_order(order_id: uuid.UUID, db: Session = Depends(get_db), current_user=Depends(admin_required)):
-    logger.info(f"Deleting order {order_id}")
-    order = _get_order_or_404(db, order_id)
+@router.delete("/{order_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_order(
+    order_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: TenantContext = Depends(admin_required),
+):
+    tenant_id = current_user.tenant_id
+    order = _get_order_or_404(db, order_id, tenant_id=tenant_id)
 
     try:
-        db.query(OrderDeliveries).filter(OrderDeliveries.order_id == order.id).delete()
-        db.query(OrderPayments).filter(OrderPayments.order_id == order.id).delete()
-        db.query(OrderItems).filter(OrderItems.order_id == order.id).delete()
+        db.query(OrderDeliveries).filter(OrderDeliveries.tenant_id == tenant_id, OrderDeliveries.order_id == order.id).delete()
+        db.query(OrderPayments).filter(OrderPayments.tenant_id == tenant_id, OrderPayments.order_id == order.id).delete()
+        db.query(OrderItems).filter(OrderItems.tenant_id == tenant_id, OrderItems.order_id == order.id).delete()
         db.delete(order)
         db.commit()
         return None
@@ -713,13 +768,16 @@ def delete_order(order_id: uuid.UUID, db: Session = Depends(get_db), current_use
         raise
 
 
-# ---------------------------------------------------------------------------
-# Status + payments
-# ---------------------------------------------------------------------------
-
 @router.patch("/{order_id}/status/", response_model=dict)
-def update_order_status(order_id: uuid.UUID, payload: dict, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    order = _get_order_or_404(db, order_id)
+def update_order_status(
+    order_id: uuid.UUID,
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: TenantContext = Depends(get_tenant_context),
+):
+    tenant_id = current_user.get("tenant_id")
+    order = _get_order_or_404(db, order_id, tenant_id=tenant_id)
+    effective_tid = getattr(order, "tenant_id", None) or tenant_id
 
     new_status_str = payload.get("status")
     try:
@@ -730,11 +788,10 @@ def update_order_status(order_id: uuid.UUID, payload: dict, db: Session = Depend
     if order.order_status == new_status:
         return {"message": "Status is already set to this value", "status": order.order_status.name}
 
-    # Lock final states (no undo flows implemented)
     if order.order_status in (OrderStatus.CANCELLED, OrderStatus.FULFILLED):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"Order status is locked ({order.order_status.value})"
+            detail=f"Order status is locked ({order.order_status.value})",
         )
 
     if new_status == OrderStatus.CANCELLED:
@@ -756,7 +813,11 @@ def update_order_status(order_id: uuid.UUID, payload: dict, db: Session = Depend
         except (TypeError, ValueError):
             pass
 
-        order_items = db.query(OrderItems).filter(OrderItems.order_id == order.id).all()
+        order_items = (
+            db.query(OrderItems)
+            .filter(OrderItems.tenant_id == effective_tid, OrderItems.order_id == order.id)
+            .all()
+        )
         remaining_rows = [
             (item, max(ZERO, _dec(item.quantity_kg) - _dec(item.delivered_kg)))
             for item in order_items
@@ -771,7 +832,6 @@ def update_order_status(order_id: uuid.UUID, payload: dict, db: Session = Depend
         order.order_status = new_status
 
     db.commit()
-    logger.info(f"Order {order.order_number} status updated to {order.order_status}")
     return {"message": "Status updated successfully", "status": order.order_status.name}
 
 
@@ -780,10 +840,11 @@ def record_delivery(
     order_id: uuid.UUID,
     payload: RecordDeliveryRequest,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user: TenantContext = Depends(get_tenant_context),
 ):
-    """Record a full or partial delivery for an order. Deducts only the delivered stock."""
-    order = _get_order_or_404(db, order_id)
+    tenant_id = current_user.get("tenant_id")
+    order = _get_order_or_404(db, order_id, tenant_id=tenant_id)
+    effective_tid = getattr(order, "tenant_id", None) or tenant_id
 
     if order.order_status == OrderStatus.CANCELLED:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This order is cancelled")
@@ -792,7 +853,11 @@ def record_delivery(
     if not payload.items:
         raise HTTPException(status_code=400, detail="Select at least one item to deliver")
 
-    order_items = db.query(OrderItems).filter(OrderItems.order_id == order.id).all()
+    order_items = (
+        db.query(OrderItems)
+        .filter(OrderItems.tenant_id == effective_tid, OrderItems.order_id == order.id)
+        .all()
+    )
     by_item_id = {str(i.id): i for i in order_items}
     by_product_id: dict[str, list[OrderItems]] = {}
     for i in order_items:
@@ -823,10 +888,7 @@ def record_delivery(
         if qty <= 0:
             raise HTTPException(status_code=400, detail="Delivery quantity must be greater than 0")
         if qty > remaining:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Only {remaining} remaining for this item",
-            )
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Only {remaining} remaining for this item")
         to_deliver.append((target, qty))
 
     delivered_by = None
@@ -845,11 +907,10 @@ def record_delivery(
         _record_delivery_rows(db, order, to_deliver, note=payload.note, delivered_by=delivered_by, is_partial=is_partial)
         db.commit()
         db.refresh(order)
-        logger.info(f"Delivery recorded | order={order.order_number} | status={order.order_status.name}")
         return {
             "message": "Delivery recorded",
             "order_status": order.order_status.name,
-            "deliveries": _deliveries_payload(db, order.id),
+            "deliveries": _deliveries_payload(db, effective_tid, order.id),
         }
     except Exception:
         db.rollback()
@@ -862,10 +923,12 @@ def delete_delivery(
     order_id: uuid.UUID,
     delivery_id: uuid.UUID,
     db: Session = Depends(get_db),
-    current_user=Depends(admin_required),
+    current_user: TenantContext = Depends(admin_required),
 ):
-    """Admin: undo a partial delivery entered by mistake and restore stock."""
-    order = _get_order_or_404(db, order_id)
+    tenant_id = current_user.get("tenant_id")
+    order = _get_order_or_404(db, order_id, tenant_id=tenant_id)
+    effective_tid = getattr(order, "tenant_id", None) or tenant_id
+
     if order.order_status == OrderStatus.FULFILLED:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -874,7 +937,11 @@ def delete_delivery(
 
     delivery = (
         db.query(OrderDeliveries)
-        .filter(OrderDeliveries.id == delivery_id, OrderDeliveries.order_id == order.id)
+        .filter(
+            OrderDeliveries.tenant_id == effective_tid,
+            OrderDeliveries.id == delivery_id,
+            OrderDeliveries.order_id == order.id,
+        )
         .first()
     )
     if not delivery:
@@ -883,12 +950,13 @@ def delete_delivery(
     try:
         delivery_items = (
             db.query(OrderDeliveryItems)
-            .filter(OrderDeliveryItems.delivery_id == delivery.id)
+            .filter(OrderDeliveryItems.tenant_id == effective_tid, OrderDeliveryItems.delivery_id == delivery.id)
             .all()
         )
         for di in delivery_items:
             if _dec(di.quantity_kg) > 0:
                 db.add(InventoryTransactions(
+                    tenant_id=effective_tid,
                     product_id=di.product_id,
                     action=InventoryActions.ADD,
                     quantity_kg=di.quantity_kg,
@@ -900,11 +968,10 @@ def delete_delivery(
         _sync_delivery_state(db, order)
         db.commit()
         db.refresh(order)
-        logger.warning(f"Delivery deleted | order={order.order_number} | delivery={delivery_id} | by={current_user.get('sub')}")
         return {
             "message": "Delivery removed",
             "order_status": order.order_status.name,
-            "deliveries": _deliveries_payload(db, order.id),
+            "deliveries": _deliveries_payload(db, effective_tid, order.id),
         }
     except Exception:
         db.rollback()
@@ -917,10 +984,11 @@ def record_payment(
     order_id: uuid.UUID,
     payload: RecordPaymentRequest,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user: TenantContext = Depends(get_tenant_context),
 ):
-    """Money received for an order (cash/UPI). Updates amount paid and payment status."""
-    order = _get_order_or_404(db, order_id)
+    tenant_id = current_user.get("tenant_id")
+    order = _get_order_or_404(db, order_id, tenant_id=tenant_id)
+    effective_tid = getattr(order, "tenant_id", None) or tenant_id
 
     if order.order_status == OrderStatus.CANCELLED:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This order is cancelled")
@@ -930,10 +998,7 @@ def record_payment(
     if balance <= 0:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This order is already fully paid")
     if amount > balance:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Only ₹{balance} is due on this order",
-        )
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Only ₹{balance} is due on this order")
 
     try:
         received_by = None
@@ -942,13 +1007,22 @@ def record_payment(
         except (TypeError, ValueError):
             pass
 
-        db.add(OrderPayments(order_id=order.id, amount=amount, note=payload.note, received_by=received_by))
+        db.add(OrderPayments(
+            tenant_id=effective_tid,
+            order_id=order.id,
+            amount=amount,
+            note=payload.note,
+            received_by=received_by,
+        ))
         db.flush()
         _sync_payment_totals(db, order)
         db.commit()
         db.refresh(order)
-        logger.info(f"Payment recorded | order={order.order_number} | amount={amount}")
-        return {"message": "Payment recorded", **_money_summary(order), "payments": _payments_payload(db, order.id)}
+        return {
+            "message": "Payment recorded",
+            **_money_summary(order),
+            "payments": _payments_payload(db, effective_tid, order.id),
+        }
     except Exception:
         db.rollback()
         logger.error("Error recording payment", exc_info=True)
@@ -960,13 +1034,18 @@ def delete_payment(
     order_id: uuid.UUID,
     payment_id: uuid.UUID,
     db: Session = Depends(get_db),
-    current_user=Depends(admin_required),
+    current_user: TenantContext = Depends(admin_required),
 ):
-    """Admin: undo a payment entered by mistake."""
-    order = _get_order_or_404(db, order_id)
+    tenant_id = current_user.get("tenant_id")
+    order = _get_order_or_404(db, order_id, tenant_id=tenant_id)
+    effective_tid = getattr(order, "tenant_id", None) or tenant_id
     payment = (
         db.query(OrderPayments)
-        .filter(OrderPayments.id == payment_id, OrderPayments.order_id == order.id)
+        .filter(
+            OrderPayments.tenant_id == effective_tid,
+            OrderPayments.id == payment_id,
+            OrderPayments.order_id == order.id,
+        )
         .first()
     )
     if not payment:
@@ -978,8 +1057,11 @@ def delete_payment(
         _sync_payment_totals(db, order)
         db.commit()
         db.refresh(order)
-        logger.warning(f"Payment deleted | order={order.order_number} | payment={payment_id} | by={current_user.get('sub')}")
-        return {"message": "Payment removed", **_money_summary(order), "payments": _payments_payload(db, order.id)}
+        return {
+            "message": "Payment removed",
+            **_money_summary(order),
+            "payments": _payments_payload(db, effective_tid, order.id),
+        }
     except Exception:
         db.rollback()
         logger.error("Error deleting payment", exc_info=True)
@@ -987,12 +1069,13 @@ def delete_payment(
 
 
 @router.patch("/{order_id}/payment-status/", response_model=dict)
-def update_payment_status(order_id: uuid.UUID, payload: dict, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    """
-    Kept for older app versions. "PAID" records a payment for the full balance.
-    Partial amounts must use POST /orders/{id}/payments.
-    """
-    order = _get_order_or_404(db, order_id)
+def update_payment_status(
+    order_id: uuid.UUID,
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: TenantContext = Depends(get_tenant_context),
+):
+    order = _get_order_or_404(db, order_id, tenant_id=current_user.get("tenant_id"))
     new_status_str = str(payload.get("status") or "").upper()
 
     if new_status_str != "PAID":
@@ -1007,21 +1090,19 @@ def update_payment_status(order_id: uuid.UUID, payload: dict, db: Session = Depe
 
 
 def invoice_pdf_bytes(db: Session, order: Orders) -> tuple[bytes, str]:
-    """The bill PDF for an order (cached in storage per invoice contents) + its file name."""
+    """The bill PDF for an order (cached in tenant-scoped storage) + its file name."""
     invoice_data = _invoice_data(db, order)
     doc_name = invoice_data["invoice_number"] or order.order_number
+    tenant_id = getattr(order, "tenant_id", None)
 
-    # The stored file name includes a fingerprint of the invoice contents, so a PDF made
-    # before an edit or a payment is never served again for the changed invoice.
     fingerprint = hashlib.sha256(
         json.dumps(invoice_data, sort_keys=True, default=str).encode("utf-8")
     ).hexdigest()[:10]
     download_filename = f"{doc_name}.pdf"
     storage_filename = f"{doc_name}-{fingerprint}.pdf"
 
-    cached = read_cached_pdf(storage_filename, folder="invoices")
+    cached = read_cached_pdf(storage_filename, folder="invoices", tenant_id=tenant_id)
     if cached:
-        logger.info(f"Found existing PDF in storage: invoices/{storage_filename}")
         return cached, download_filename
 
     pdf_bytes = generate_invoice_pdf_content(invoice_data)
@@ -1029,19 +1110,23 @@ def invoice_pdf_bytes(db: Session, order: Orders) -> tuple[bytes, str]:
         raise HTTPException(status_code=500, detail="Failed to generate PDF")
 
     try:
-        stored_path = save_pdf(pdf_bytes, storage_filename, folder="invoices")
-        logger.info(f"New PDF generated and cached: {stored_path}")
+        save_pdf(pdf_bytes, storage_filename, folder="invoices", tenant_id=tenant_id)
     except Exception as e:
-        logger.error(f"Failed to upload PDF: {str(e)}")
+        logger.error("Failed to upload PDF: %s", e)
 
     return pdf_bytes, download_filename
 
 
-@router.get('/{order_id}/invoice.pdf')
-def download_invoice(order_id: uuid.UUID, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    logger.info(f"PDF download requested for order {order_id}")
-    order = _get_order_or_404(db, order_id)
+@router.get("/{order_id}/invoice.pdf")
+def download_invoice(
+    order_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: TenantContext = Depends(get_tenant_context),
+):
+    order = _get_order_or_404(db, order_id, tenant_id=current_user.tenant_id)
     pdf_bytes, download_filename = invoice_pdf_bytes(db, order)
-    return Response(content=pdf_bytes, media_type="application/pdf", headers={
-        "Content-Disposition": f"attachment; filename={download_filename}"
-    })
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename={download_filename}"},
+    )
