@@ -30,7 +30,9 @@ def _summary_subquery(db: Session):
             func.count(Orders.id).filter(active).label("orders_count"),
             func.coalesce(func.sum(case((active, Orders.total), else_=0)), 0).label("total_billed"),
             func.coalesce(func.sum(case((active, Orders.amount_paid), else_=0)), 0).label("total_paid"),
-            func.count(Orders.id).filter(Orders.order_status == OrderStatus.PENDING).label("pending_orders"),
+            func.count(Orders.id).filter(
+                Orders.order_status.in_([OrderStatus.PENDING, OrderStatus.PARTIAL])
+            ).label("pending_orders"),
             func.max(Orders.created_at).label("last_order_at"),
         )
         .group_by(Orders.customer_id)

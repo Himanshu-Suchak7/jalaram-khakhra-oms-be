@@ -81,6 +81,7 @@ class ProductUnits(TimeStamp, Base):
 
 class OrderStatus(enum.Enum):
     PENDING = 'pending'
+    PARTIAL = 'partial'
     FULFILLED = 'fulfilled'
     CANCELLED = 'cancelled'
 
@@ -145,6 +146,7 @@ class OrderItems(TimeStamp, Base):
     order_id = Column(UUID(as_uuid=True), ForeignKey("orders.id", ondelete="CASCADE"), nullable=False)
     product_id = Column(UUID(as_uuid=True), ForeignKey("products.id", ondelete="RESTRICT"), nullable=False)
     quantity_kg = Column(Numeric(10, 2), nullable=False)
+    delivered_kg = Column(Numeric(10, 2), nullable=False, default=0, server_default="0")
     price_per_kg = Column(Numeric(10, 2), nullable=False)
     # Snapshotted cost price at time of order creation/update (full edit only).
     cost_price_per_kg = Column(Numeric(10, 2), nullable=True)
@@ -153,6 +155,25 @@ class OrderItems(TimeStamp, Base):
     profit = Column(Numeric(12, 2), nullable=True)
     # Unit of the product when it was ordered (kept so old orders/bills stay correct).
     unit = Column(String(30), nullable=False, default="kg", server_default="kg")
+
+
+class OrderDeliveries(TimeStamp, Base):
+    """One dispatch/delivery event for an order (supports partial deliveries)."""
+    __tablename__ = "order_deliveries"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    order_id = Column(UUID(as_uuid=True), ForeignKey("orders.id", ondelete="CASCADE"), nullable=False, index=True)
+    note = Column(Text, nullable=True)
+    delivered_by = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+
+class OrderDeliveryItems(TimeStamp, Base):
+    """Line items included in a single delivery dispatch."""
+    __tablename__ = "order_delivery_items"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    delivery_id = Column(UUID(as_uuid=True), ForeignKey("order_deliveries.id", ondelete="CASCADE"), nullable=False, index=True)
+    order_item_id = Column(UUID(as_uuid=True), ForeignKey("order_items.id", ondelete="CASCADE"), nullable=False, index=True)
+    product_id = Column(UUID(as_uuid=True), ForeignKey("products.id", ondelete="RESTRICT"), nullable=False)
+    quantity_kg = Column(Numeric(10, 2), nullable=False)
 
 
 class InventoryActions(enum.Enum):

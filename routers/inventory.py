@@ -53,10 +53,10 @@ def get_inventory_summary(db: Session = Depends(get_db), current_user=Depends(ge
             reserved_subq = (
                 db.query(
                     OrderItems.product_id,
-                    func.sum(OrderItems.quantity_kg).label("reserved"),
+                    func.sum(OrderItems.quantity_kg - OrderItems.delivered_kg).label("reserved"),
                 )
                 .join(Orders, Orders.id == OrderItems.order_id)
-                .filter(Orders.order_status == OrderStatus.PENDING)
+                .filter(Orders.order_status.in_([OrderStatus.PENDING, OrderStatus.PARTIAL]))
                 .group_by(OrderItems.product_id)
                 .subquery()
             )
@@ -156,10 +156,10 @@ def get_inventory_items(
             reserved_subq = (
                 db.query(
                     OrderItems.product_id,
-                    func.sum(OrderItems.quantity_kg).label("reserved"),
+                    func.sum(OrderItems.quantity_kg - OrderItems.delivered_kg).label("reserved"),
                 )
                 .join(Orders, Orders.id == OrderItems.order_id)
-                .filter(Orders.order_status == OrderStatus.PENDING)
+                .filter(Orders.order_status.in_([OrderStatus.PENDING, OrderStatus.PARTIAL]))
                 .group_by(OrderItems.product_id)
                 .subquery()
             )
@@ -270,12 +270,12 @@ def add_stock(
             .scalar()
         ) or 0
 
-        # --- Reserved stock (PENDING orders) ---
+        # --- Reserved stock (PENDING and PARTIAL orders: undelivered qty) ---
         reserved = (
-            db.query(func.coalesce(func.sum(OrderItems.quantity_kg), 0))
+            db.query(func.coalesce(func.sum(OrderItems.quantity_kg - OrderItems.delivered_kg), 0))
             .join(Orders, Orders.id == OrderItems.order_id)
             .filter(OrderItems.product_id == product_id)
-            .filter(Orders.order_status == OrderStatus.PENDING)
+            .filter(Orders.order_status.in_([OrderStatus.PENDING, OrderStatus.PARTIAL]))
             .scalar()
         ) or 0
 

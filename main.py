@@ -2,7 +2,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from starlette.middleware.cors import CORSMiddleware
 
-from routers import auth, users, customers, business, products, orders, inventory, dashboard, profit, whatsapp, catalogue
+from routers import auth, users, customers, business, products, orders, inventory, dashboard, profit, sales, whatsapp, catalogue
 from settings import settings, DEVELOPMENT
 from utils.ttl_cache import clear_all_caches
 
@@ -17,6 +17,7 @@ app.include_router(orders.router)
 app.include_router(inventory.router)
 app.include_router(dashboard.router)
 app.include_router(profit.router)
+app.include_router(sales.router)
 app.include_router(whatsapp.router)
 app.include_router(catalogue.router)
 

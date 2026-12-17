@@ -13,12 +13,15 @@ from sqlalchemy.orm import Session
 from core.logger import get_logger
 from database.database import get_db
 from database.database_models import (
-    Orders, Customers, OrderItems, OrderPayments, BusinessSettings, Products,
-    InventoryTransactions, InventoryActions, OrderStatus, PaymentStatus, WhatsAppMessages,
+    Orders, Customers, OrderItems, OrderPayments, OrderDeliveries, OrderDeliveryItems,
+    BusinessSettings, Products, Users, InventoryTransactions, InventoryActions,
+    OrderStatus, PaymentStatus, WhatsAppMessages,
 )
 from dependencies.auth import get_current_user
 from dependencies.roles import admin_required
-from schemas.pydantic_models import OrdersListResponse, InvoiceResponse, CreateOrderRequest, RecordPaymentRequest
+from schemas.pydantic_models import (
+    OrdersListResponse, InvoiceResponse, CreateOrderRequest, RecordPaymentRequest, RecordDeliveryRequest,
+)
 from utils.generate_order_number import generate_order_number
 from utils.generate_invoice_number import generate_invoice_number
 from utils.pdf_generator import generate_invoice_pdf_content
@@ -189,6 +192,125 @@ def _money_summary(order: Orders) -> dict:
     }
 
 
+def _deliveries_payload(db: Session, order_id) -> list[dict]:
+    try:
+        with db.begin_nested():
+            deliveries = (
+                db.query(OrderDeliveries, Users.name.label("user_name"))
+                .outerjoin(Users, Users.id == OrderDeliveries.delivered_by)
+                .filter(OrderDeliveries.order_id == order_id)
+                .order_by(OrderDeliveries.created_at.asc())
+                .all()
+            )
+            if not deliveries:
+                return []
+            delivery_ids = [d.OrderDeliveries.id for d in deliveries]
+            item_rows = (
+                db.query(OrderDeliveryItems, Products.product_name, OrderItems.unit)
+                .join(Products, Products.id == OrderDeliveryItems.product_id)
+                .join(OrderItems, OrderItems.id == OrderDeliveryItems.order_item_id)
+                .filter(OrderDeliveryItems.delivery_id.in_(delivery_ids))
+                .all()
+            )
+    except ProgrammingError:
+        logger.warning("order_deliveries table missing: run `alembic upgrade head`")
+        return []
+
+    by_delivery: dict[str, list[dict]] = {}
+    for row in item_rows:
+        di = row.OrderDeliveryItems
+        by_delivery.setdefault(str(di.delivery_id), []).append({
+            "order_item_id": str(di.order_item_id),
+            "product_id": str(di.product_id),
+            "product_name": row.product_name,
+            "quantity_kg": float(di.quantity_kg),
+            "unit": row.unit,
+        })
+
+    return [
+        {
+            "id": str(d.OrderDeliveries.id),
+            "note": d.OrderDeliveries.note,
+            "delivered_by_name": d.user_name,
+            "created_at": d.OrderDeliveries.created_at.isoformat(),
+            "items": by_delivery.get(str(d.OrderDeliveries.id), []),
+        }
+        for d in deliveries
+    ]
+
+
+def _sync_delivery_state(db: Session, order: Orders) -> None:
+    """Recompute each OrderItems.delivered_kg from the delivery ledger and update order_status."""
+    items = db.query(OrderItems).filter(OrderItems.order_id == order.id).all()
+    if not items:
+        return
+
+    delivered_by_item = dict(
+        db.query(
+            OrderDeliveryItems.order_item_id,
+            func.coalesce(func.sum(OrderDeliveryItems.quantity_kg), 0),
+        )
+        .join(OrderDeliveries, OrderDeliveries.id == OrderDeliveryItems.delivery_id)
+        .filter(OrderDeliveries.order_id == order.id)
+        .group_by(OrderDeliveryItems.order_item_id)
+        .all()
+    )
+
+    any_delivered = False
+    all_delivered = True
+    for item in items:
+        delivered = _dec(delivered_by_item.get(item.id, 0))
+        item.delivered_kg = delivered
+        if delivered > 0:
+            any_delivered = True
+        if delivered < _dec(item.quantity_kg):
+            all_delivered = False
+
+    if order.order_status == OrderStatus.CANCELLED:
+        return
+
+    if all_delivered:
+        order.order_status = OrderStatus.FULFILLED
+        _issue_invoice(db, order)
+    elif any_delivered:
+        order.order_status = OrderStatus.PARTIAL
+    else:
+        order.order_status = OrderStatus.PENDING
+
+
+def _record_delivery_rows(
+    db: Session,
+    order: Orders,
+    item_quantities: list[tuple[OrderItems, Decimal]],
+    note: str | None,
+    delivered_by: uuid.UUID | None,
+    is_partial: bool,
+) -> None:
+    delivery = OrderDeliveries(order_id=order.id, note=note, delivered_by=delivered_by)
+    db.add(delivery)
+    db.flush()
+
+    suffix = " (part delivery)" if is_partial else ""
+    for order_item, qty in item_quantities:
+        if qty <= 0:
+            continue
+        db.add(OrderDeliveryItems(
+            delivery_id=delivery.id,
+            order_item_id=order_item.id,
+            product_id=order_item.product_id,
+            quantity_kg=qty,
+        ))
+        db.add(InventoryTransactions(
+            product_id=order_item.product_id,
+            action=InventoryActions.DEDUCT,
+            quantity_kg=qty,
+            notes=f"Deducted for Order {order.order_number}{suffix}",
+        ))
+
+    db.flush()
+    _sync_delivery_state(db, order)
+
+
 # ---------------------------------------------------------------------------
 # Read
 # ---------------------------------------------------------------------------
@@ -209,7 +331,12 @@ def get_orders(
 
     try:
         items_count = (
-            db.query(OrderItems.order_id, func.count(OrderItems.id).label("n"))
+            db.query(
+                OrderItems.order_id,
+                func.count(OrderItems.id).label("n"),
+                func.coalesce(func.sum(OrderItems.quantity_kg), 0).label("total_kg"),
+                func.coalesce(func.sum(OrderItems.delivered_kg), 0).label("delivered_kg"),
+            )
             .group_by(OrderItems.order_id)
             .subquery()
         )
@@ -226,6 +353,8 @@ def get_orders(
                 Orders.total,
                 Orders.amount_paid,
                 func.coalesce(items_count.c.n, 0).label("items_count"),
+                func.coalesce(items_count.c.total_kg, 0).label("total_kg"),
+                func.coalesce(items_count.c.delivered_kg, 0).label("delivered_kg"),
             )
             .outerjoin(items_count, items_count.c.order_id == Orders.id)
         )
@@ -267,6 +396,8 @@ def get_orders(
                 "amount_paid": round(float(paid), 2),
                 "balance_due": round(float(balance), 2),
                 "items_count": int(r.items_count or 0),
+                "total_kg": round(float(r.total_kg or 0), 2),
+                "delivered_kg": round(float(r.delivered_kg or 0), 2),
                 "order_status": r.order_status.name,
                 "payment_status": r.payment_status.name,
                 "created_at": r.created_at.isoformat(),
@@ -409,13 +540,17 @@ def get_order(order_id: uuid.UUID, db: Session = Depends(get_db), current_user=D
         },
         "money": _money_summary(order),
         "payments": _payments_payload(db, order.id),
+        "deliveries": _deliveries_payload(db, order.id),
         "whatsapp": _whatsapp_payload(db, order.id),
         "items": [
             {
+                "id": str(item.OrderItems.id),
                 "product_id": str(item.OrderItems.product_id),
                 "product_name": item.product_name,
                 "image": item.product_image,
                 "quantity_kg": float(item.OrderItems.quantity_kg),
+                "delivered_kg": float(item.OrderItems.delivered_kg or 0),
+                "remaining_kg": float(max(ZERO, _dec(item.OrderItems.quantity_kg) - _dec(item.OrderItems.delivered_kg))),
                 "price_per_kg": float(item.OrderItems.price_per_kg),
                 "cost_price_per_kg": float(item.OrderItems.cost_price_per_kg)
                 if (is_admin and item.OrderItems.cost_price_per_kg is not None) else None,
@@ -502,7 +637,7 @@ def update_order(order_id: uuid.UUID, payload: CreateOrderRequest, db: Session =
             edit_mode = "none"
         elif order.order_status == OrderStatus.FULFILLED:
             edit_mode = "notes_only"   # the bill is issued and frozen
-        elif has_payments:
+        elif has_payments or order.order_status == OrderStatus.PARTIAL:
             edit_mode = "limited"
 
         if edit_mode == "none":
@@ -566,6 +701,7 @@ def delete_order(order_id: uuid.UUID, db: Session = Depends(get_db), current_use
     order = _get_order_or_404(db, order_id)
 
     try:
+        db.query(OrderDeliveries).filter(OrderDeliveries.order_id == order.id).delete()
         db.query(OrderPayments).filter(OrderPayments.order_id == order.id).delete()
         db.query(OrderItems).filter(OrderItems.order_id == order.id).delete()
         db.delete(order)
@@ -601,28 +737,179 @@ def update_order_status(order_id: uuid.UUID, payload: dict, db: Session = Depend
             detail=f"Order status is locked ({order.order_status.value})"
         )
 
-    if new_status == OrderStatus.CANCELLED and _dec(order.amount_paid) > 0:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Money was received for this order. Remove the payment first, then cancel.",
-        )
+    if new_status == OrderStatus.CANCELLED:
+        if order.order_status == OrderStatus.PARTIAL:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Some items are already delivered for this order. Remove the delivery first, then cancel.",
+            )
+        if _dec(order.amount_paid) > 0:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Money was received for this order. Remove the payment first, then cancel.",
+            )
 
     if new_status == OrderStatus.FULFILLED:
-        _issue_invoice(db, order)
+        delivered_by = None
+        try:
+            delivered_by = uuid.UUID(str(current_user.get("sub")))
+        except (TypeError, ValueError):
+            pass
 
         order_items = db.query(OrderItems).filter(OrderItems.order_id == order.id).all()
-        for item in order_items:
-            db.add(InventoryTransactions(
-                product_id=item.product_id,
-                action=InventoryActions.DEDUCT,
-                quantity_kg=item.quantity_kg,
-                notes=f"Deducted for Order {order.order_number}"
-            ))
+        remaining_rows = [
+            (item, max(ZERO, _dec(item.quantity_kg) - _dec(item.delivered_kg)))
+            for item in order_items
+        ]
+        remaining_rows = [(item, rem) for item, rem in remaining_rows if rem > 0]
+        if remaining_rows:
+            _record_delivery_rows(db, order, remaining_rows, note=None, delivered_by=delivered_by, is_partial=False)
+        else:
+            _issue_invoice(db, order)
+            order.order_status = OrderStatus.FULFILLED
+    else:
+        order.order_status = new_status
 
-    order.order_status = new_status
     db.commit()
     logger.info(f"Order {order.order_number} status updated to {order.order_status}")
     return {"message": "Status updated successfully", "status": order.order_status.name}
+
+
+@router.post("/{order_id}/deliveries", status_code=status.HTTP_201_CREATED)
+def record_delivery(
+    order_id: uuid.UUID,
+    payload: RecordDeliveryRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """Record a full or partial delivery for an order. Deducts only the delivered stock."""
+    order = _get_order_or_404(db, order_id)
+
+    if order.order_status == OrderStatus.CANCELLED:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This order is cancelled")
+    if order.order_status == OrderStatus.FULFILLED:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This order is already fully delivered")
+    if not payload.items:
+        raise HTTPException(status_code=400, detail="Select at least one item to deliver")
+
+    order_items = db.query(OrderItems).filter(OrderItems.order_id == order.id).all()
+    by_item_id = {str(i.id): i for i in order_items}
+    by_product_id: dict[str, list[OrderItems]] = {}
+    for i in order_items:
+        by_product_id.setdefault(str(i.product_id), []).append(i)
+
+    seen_items: set[uuid.UUID] = set()
+    to_deliver: list[tuple[OrderItems, Decimal]] = []
+
+    for entry in payload.items:
+        target = None
+        if entry.order_item_id:
+            target = by_item_id.get(str(entry.order_item_id))
+        elif entry.product_id:
+            matches = by_product_id.get(str(entry.product_id), [])
+            if len(matches) == 1:
+                target = matches[0]
+            elif len(matches) > 1:
+                raise HTTPException(status_code=400, detail="Multiple lines share this product; specify order_item_id")
+
+        if not target:
+            raise HTTPException(status_code=404, detail="Order item not found")
+        if target.id in seen_items:
+            raise HTTPException(status_code=400, detail="Duplicate item in delivery request")
+        seen_items.add(target.id)
+
+        qty = _dec(entry.quantity_kg)
+        remaining = max(ZERO, _dec(target.quantity_kg) - _dec(target.delivered_kg))
+        if qty <= 0:
+            raise HTTPException(status_code=400, detail="Delivery quantity must be greater than 0")
+        if qty > remaining:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Only {remaining} remaining for this item",
+            )
+        to_deliver.append((target, qty))
+
+    delivered_by = None
+    try:
+        delivered_by = uuid.UUID(str(current_user.get("sub")))
+    except (TypeError, ValueError):
+        pass
+
+    deliver_map = {item.id: qty for item, qty in to_deliver}
+    is_partial = any(
+        (_dec(item.delivered_kg) + deliver_map.get(item.id, ZERO)) < _dec(item.quantity_kg)
+        for item in order_items
+    )
+
+    try:
+        _record_delivery_rows(db, order, to_deliver, note=payload.note, delivered_by=delivered_by, is_partial=is_partial)
+        db.commit()
+        db.refresh(order)
+        logger.info(f"Delivery recorded | order={order.order_number} | status={order.order_status.name}")
+        return {
+            "message": "Delivery recorded",
+            "order_status": order.order_status.name,
+            "deliveries": _deliveries_payload(db, order.id),
+        }
+    except Exception:
+        db.rollback()
+        logger.error("Error recording delivery", exc_info=True)
+        raise
+
+
+@router.delete("/{order_id}/deliveries/{delivery_id}", response_model=dict)
+def delete_delivery(
+    order_id: uuid.UUID,
+    delivery_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user=Depends(admin_required),
+):
+    """Admin: undo a partial delivery entered by mistake and restore stock."""
+    order = _get_order_or_404(db, order_id)
+    if order.order_status == OrderStatus.FULFILLED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Order is already fully delivered and invoiced",
+        )
+
+    delivery = (
+        db.query(OrderDeliveries)
+        .filter(OrderDeliveries.id == delivery_id, OrderDeliveries.order_id == order.id)
+        .first()
+    )
+    if not delivery:
+        raise HTTPException(status_code=404, detail="Delivery not found")
+
+    try:
+        delivery_items = (
+            db.query(OrderDeliveryItems)
+            .filter(OrderDeliveryItems.delivery_id == delivery.id)
+            .all()
+        )
+        for di in delivery_items:
+            if _dec(di.quantity_kg) > 0:
+                db.add(InventoryTransactions(
+                    product_id=di.product_id,
+                    action=InventoryActions.ADD,
+                    quantity_kg=di.quantity_kg,
+                    notes=f"Restored from undone delivery for Order {order.order_number}",
+                ))
+
+        db.delete(delivery)
+        db.flush()
+        _sync_delivery_state(db, order)
+        db.commit()
+        db.refresh(order)
+        logger.warning(f"Delivery deleted | order={order.order_number} | delivery={delivery_id} | by={current_user.get('sub')}")
+        return {
+            "message": "Delivery removed",
+            "order_status": order.order_status.name,
+            "deliveries": _deliveries_payload(db, order.id),
+        }
+    except Exception:
+        db.rollback()
+        logger.error("Error deleting delivery", exc_info=True)
+        raise
 
 
 @router.post("/{order_id}/payments", status_code=status.HTTP_201_CREATED)

@@ -26,19 +26,26 @@ _summary_cache: TTLCache[dict] = TTLCache(ttl_seconds=10, maxsize=32)
 
 
 @router.get("/summary", response_model=ProfitSummaryResponse)
-def get_profit_summary(db: Session = Depends(get_db), current_user=Depends(admin_required)):
+def get_profit_summary(
+    from_date: date | None = Query(None),
+    to_date: date | None = Query(None),
+    db: Session = Depends(get_db),
+    current_user=Depends(admin_required),
+):
     """
     Profit KPIs:
     - accrued: FULFILLED orders (any payment status)
     - realized: FULFILLED + PAID orders
     Boundaries use IST business time; DB filtering uses UTC.
     """
-    cache_key = "profit_summary_v2"
+    has_range = from_date is not None or to_date is not None
+    cache_key = f"profit_summary_v2:{from_date}:{to_date}"
 
     def _compute() -> dict:
         as_of_ist = now_ist()
         today_utc_start, today_utc_end = ist_day_bounds(as_of_ist.date())
         month_utc_start, month_utc_end = ist_month_to_date_bounds(as_of_ist)
+        range_utc_start, range_utc_end = ist_date_range_bounds(from_date, to_date) if has_range else (None, None)
 
         order_profit_subq = (
             db.query(
@@ -59,94 +66,114 @@ def get_profit_summary(db: Session = Depends(get_db), current_user=Depends(admin
         def _count_case(extra_filter):
             return case((extra_filter, 1), else_=0)
 
-        row = (
-            db.query(
-                func.coalesce(func.sum(case((profit_col.isnot(None), profit_col), else_=0)), 0).label("accrued_total"),
-                func.coalesce(
-                    func.sum(_profit_case(and_(created_at >= today_utc_start, created_at < today_utc_end))), 0
-                ).label("accrued_today"),
-                func.coalesce(
-                    func.sum(_profit_case(and_(created_at >= month_utc_start, created_at < month_utc_end))), 0
-                ).label("accrued_month"),
-                func.coalesce(
-                    func.sum(
-                        case(
-                            (and_(profit_col.isnot(None), Orders.payment_status == PaymentStatus.PAID), profit_col),
-                            else_=0,
-                        )
-                    ),
-                    0,
-                ).label("realized_total"),
-                func.coalesce(
-                    func.sum(
-                        case(
-                            (
-                                and_(
-                                    profit_col.isnot(None),
-                                    Orders.payment_status == PaymentStatus.PAID,
-                                    created_at >= today_utc_start,
-                                    created_at < today_utc_end,
-                                ),
-                                profit_col,
-                            ),
-                            else_=0,
-                        )
-                    ),
-                    0,
-                ).label("realized_today"),
-                func.coalesce(
-                    func.sum(
-                        case(
-                            (
-                                and_(
-                                    profit_col.isnot(None),
-                                    Orders.payment_status == PaymentStatus.PAID,
-                                    created_at >= month_utc_start,
-                                    created_at < month_utc_end,
-                                ),
-                                profit_col,
-                            ),
-                            else_=0,
-                        )
-                    ),
-                    0,
-                ).label("realized_month"),
-                func.coalesce(func.sum(_count_case(True)), 0).label("fulfilled_orders_total"),
-                func.coalesce(func.sum(_count_case(and_(created_at >= today_utc_start, created_at < today_utc_end))), 0).label(
-                    "fulfilled_orders_today"
+        range_conds = []
+        if range_utc_start is not None:
+            range_conds.append(created_at >= range_utc_start)
+        if range_utc_end is not None:
+            range_conds.append(created_at < range_utc_end)
+        range_cond = and_(*range_conds) if range_conds else True
+
+        cols = [
+            func.coalesce(func.sum(case((profit_col.isnot(None), profit_col), else_=0)), 0).label("accrued_total"),
+            func.coalesce(
+                func.sum(_profit_case(and_(created_at >= today_utc_start, created_at < today_utc_end))), 0
+            ).label("accrued_today"),
+            func.coalesce(
+                func.sum(_profit_case(and_(created_at >= month_utc_start, created_at < month_utc_end))), 0
+            ).label("accrued_month"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (and_(profit_col.isnot(None), Orders.payment_status == PaymentStatus.PAID), profit_col),
+                        else_=0,
+                    )
                 ),
-                func.coalesce(func.sum(_count_case(and_(created_at >= month_utc_start, created_at < month_utc_end))), 0).label(
-                    "fulfilled_orders_month"
-                ),
-                func.coalesce(func.sum(_count_case(Orders.payment_status == PaymentStatus.PAID)), 0).label(
-                    "realized_orders_total"
-                ),
-                func.coalesce(
-                    func.sum(
-                        _count_case(
+                0,
+            ).label("realized_total"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
                             and_(
+                                profit_col.isnot(None),
                                 Orders.payment_status == PaymentStatus.PAID,
                                 created_at >= today_utc_start,
                                 created_at < today_utc_end,
-                            )
-                        )
-                    ),
-                    0,
-                ).label("realized_orders_today"),
-                func.coalesce(
-                    func.sum(
-                        _count_case(
+                            ),
+                            profit_col,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("realized_today"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
                             and_(
+                                profit_col.isnot(None),
                                 Orders.payment_status == PaymentStatus.PAID,
                                 created_at >= month_utc_start,
                                 created_at < month_utc_end,
-                            )
+                            ),
+                            profit_col,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("realized_month"),
+            func.coalesce(func.sum(_count_case(True)), 0).label("fulfilled_orders_total"),
+            func.coalesce(func.sum(_count_case(and_(created_at >= today_utc_start, created_at < today_utc_end))), 0).label(
+                "fulfilled_orders_today"
+            ),
+            func.coalesce(func.sum(_count_case(and_(created_at >= month_utc_start, created_at < month_utc_end))), 0).label(
+                "fulfilled_orders_month"
+            ),
+            func.coalesce(func.sum(_count_case(Orders.payment_status == PaymentStatus.PAID)), 0).label(
+                "realized_orders_total"
+            ),
+            func.coalesce(
+                func.sum(
+                    _count_case(
+                        and_(
+                            Orders.payment_status == PaymentStatus.PAID,
+                            created_at >= today_utc_start,
+                            created_at < today_utc_end,
                         )
-                    ),
-                    0,
-                ).label("realized_orders_month"),
-                func.coalesce(func.sum(case((profit_col.is_(None), 1), else_=0)), 0).label("missing_profit_orders_total"),
-            )
+                    )
+                ),
+                0,
+            ).label("realized_orders_today"),
+            func.coalesce(
+                func.sum(
+                    _count_case(
+                        and_(
+                            Orders.payment_status == PaymentStatus.PAID,
+                            created_at >= month_utc_start,
+                            created_at < month_utc_end,
+                        )
+                    )
+                ),
+                0,
+            ).label("realized_orders_month"),
+            func.coalesce(func.sum(case((profit_col.is_(None), 1), else_=0)), 0).label("missing_profit_orders_total"),
+        ]
+        if has_range:
+            cols.extend([
+                func.coalesce(func.sum(_profit_case(range_cond)), 0).label("accrued_range"),
+                func.coalesce(
+                    func.sum(_profit_case(and_(Orders.payment_status == PaymentStatus.PAID, range_cond))), 0
+                ).label("realized_range"),
+                func.coalesce(func.sum(_count_case(range_cond)), 0).label("fulfilled_orders_range"),
+                func.coalesce(
+                    func.sum(_count_case(and_(Orders.payment_status == PaymentStatus.PAID, range_cond))), 0
+                ).label("realized_orders_range"),
+            ])
+
+        row = (
+            db.query(*cols)
             .outerjoin(order_profit_subq, order_profit_subq.c.order_id == Orders.id)
             .filter(Orders.order_status == OrderStatus.FULFILLED)
             .one()
@@ -159,18 +186,22 @@ def get_profit_summary(db: Session = Depends(get_db), current_user=Depends(admin
                 "total_profit": round(float(row.accrued_total or 0), 2),
                 "today_profit": round(float(row.accrued_today or 0), 2),
                 "month_profit": round(float(row.accrued_month or 0), 2),
+                "range_profit": round(float(row.accrued_range or 0), 2) if has_range else None,
             },
             "realized": {
                 "total_profit": round(float(row.realized_total or 0), 2),
                 "today_profit": round(float(row.realized_today or 0), 2),
                 "month_profit": round(float(row.realized_month or 0), 2),
+                "range_profit": round(float(row.realized_range or 0), 2) if has_range else None,
             },
             "fulfilled_orders_total": int(row.fulfilled_orders_total or 0),
             "fulfilled_orders_today": int(row.fulfilled_orders_today or 0),
             "fulfilled_orders_month": int(row.fulfilled_orders_month or 0),
+            "fulfilled_orders_range": int(row.fulfilled_orders_range or 0) if has_range else None,
             "realized_orders_total": int(row.realized_orders_total or 0),
             "realized_orders_today": int(row.realized_orders_today or 0),
             "realized_orders_month": int(row.realized_orders_month or 0),
+            "realized_orders_range": int(row.realized_orders_range or 0) if has_range else None,
             "missing_profit_orders_total": int(row.missing_profit_orders_total or 0),
         }
 

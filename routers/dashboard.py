@@ -43,7 +43,10 @@ def get_dashboard_overview(db: Session = Depends(get_db), current_user=Depends(g
                     )
                 )
 
-            pending_cnt = func.coalesce(func.sum(case((Orders.order_status == OrderStatus.PENDING, 1), else_=0)), 0)
+            pending_cnt = func.coalesce(
+                func.sum(case((Orders.order_status.in_([OrderStatus.PENDING, OrderStatus.PARTIAL]), 1), else_=0)),
+                0,
+            )
             fulfilled_cnt = func.coalesce(func.sum(case((Orders.order_status == OrderStatus.FULFILLED, 1), else_=0)), 0)
             cancelled_cnt = func.coalesce(func.sum(case((Orders.order_status == OrderStatus.CANCELLED, 1), else_=0)), 0)
             total_rev = func.coalesce(

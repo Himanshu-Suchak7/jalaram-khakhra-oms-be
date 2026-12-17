@@ -140,6 +140,8 @@ class OrderResponse(BaseModel):
     amount_paid: float
     balance_due: float
     items_count: int
+    total_kg: Optional[float] = None
+    delivered_kg: Optional[float] = None
     order_status: str
     payment_status: str
     created_at: datetime
@@ -156,6 +158,17 @@ class OrderItemModel(BaseModel):
 
 class RecordPaymentRequest(BaseModel):
     amount: Decimal = Field(..., gt=0, max_digits=12, decimal_places=2)
+    note: Optional[str] = Field(None, max_length=500)
+
+
+class DeliveryItemInput(BaseModel):
+    order_item_id: Optional[uuid.UUID] = None
+    product_id: Optional[uuid.UUID] = None
+    quantity_kg: Decimal = Field(..., gt=0, max_digits=10, decimal_places=2)
+
+
+class RecordDeliveryRequest(BaseModel):
+    items: list[DeliveryItemInput]
     note: Optional[str] = Field(None, max_length=500)
 
 class CreateOrderRequest(BaseModel):
@@ -207,6 +220,7 @@ class ProfitSummaryBlock(BaseModel):
     total_profit: float
     today_profit: float
     month_profit: float
+    range_profit: Optional[float] = None
 
 class ProfitSummaryResponse(BaseModel):
     currency: str = "INR"
@@ -216,15 +230,18 @@ class ProfitSummaryResponse(BaseModel):
     fulfilled_orders_total: int
     fulfilled_orders_today: int
     fulfilled_orders_month: int
+    fulfilled_orders_range: Optional[int] = None
     realized_orders_total: int
     realized_orders_today: int
     realized_orders_month: int
+    realized_orders_range: Optional[int] = None
     missing_profit_orders_total: int
 
 class ProfitProductRow(BaseModel):
     product_id: uuid.UUID
     product_name: str
     quantity_sold_kg: float
+    unit: str = "kg"
     revenue: float
     profit: float
     margin_percent: Optional[float] = None
@@ -246,6 +263,50 @@ class ProfitOrdersResponse(BaseModel):
     currency: str = "INR"
     period: dict
     orders: list[ProfitOrderRow]
+
+# --- Sales Models ---
+
+class SalesPeriodBlock(BaseModel):
+    total_sales: float
+    received: float
+    pending: float
+    orders_count: int
+    paid_orders_count: int
+
+class SalesSummaryResponse(BaseModel):
+    currency: str = "INR"
+    as_of: str
+    today: SalesPeriodBlock
+    month: SalesPeriodBlock
+    all: SalesPeriodBlock
+    range: Optional[SalesPeriodBlock] = None
+
+class SalesProductRow(BaseModel):
+    product_id: uuid.UUID
+    product_name: str
+    quantity_sold_kg: float
+    unit: str = "kg"
+    revenue: float
+
+class SalesProductsResponse(BaseModel):
+    currency: str = "INR"
+    period: dict
+    items: list[SalesProductRow]
+
+class SalesOrderRow(BaseModel):
+    order_id: uuid.UUID
+    order_number: str
+    customer_name: str
+    order_date: str
+    payment_status: str
+    total: float
+    amount_paid: float
+    balance_due: float
+
+class SalesOrdersResponse(BaseModel):
+    currency: str = "INR"
+    period: dict
+    orders: list[SalesOrderRow]
 
 # --- Invoice Models ---
 
