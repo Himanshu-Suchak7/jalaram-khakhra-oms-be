@@ -18,6 +18,7 @@ from database.database import SessionLocal, set_tenant_rls_context
 from database.database_models import BusinessSettings, Products, Tenants, Users
 from utils.storage import get_storage
 from utils.storage_backends import PRIVATE_CATEGORIES, PUBLIC_CATEGORIES, StorageProvider
+from utils.storage_backends.base import InvalidFile, InvalidStoragePath
 
 logger = logging.getLogger("migrate_storage")
 logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
@@ -89,7 +90,10 @@ def migrate_storage(dry_run: bool = True) -> None:
                 if len(parts) != 2:
                     continue
                 _, name = parts
-                _copy_if_needed(storage, obj_path, f"{tid}/{category}/{name}", dry_run=dry_run)
+                try:
+                    _copy_if_needed(storage, obj_path, f"{tid}/{category}/{name}", dry_run=dry_run)
+                except (InvalidStoragePath, InvalidFile) as exc:
+                    logger.warning("Skipping %s: %s", obj_path, exc)
 
         # 2. Update DB URLs on business_settings, products, users
         biz = session.query(BusinessSettings).filter(BusinessSettings.tenant_id == tenant.id).first()

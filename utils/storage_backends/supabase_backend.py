@@ -170,7 +170,7 @@ class SupabaseStorage(StorageProvider):
                 raise StorageError(f"Supabase list error: {e}") from e
             for row in rows:
                 name = row.get("name")
-                if not name or row.get("id") is None:
+                if not name or name.startswith(".") or row.get("id") is None:
                     continue
                 out.append(f"{clean}/{name}")
             if len(rows) < limit:
